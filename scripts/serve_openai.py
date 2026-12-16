@@ -155,6 +155,51 @@ def health():
     return {"status": "ok", "model": STATE["model_id"], "max_ctx": STATE["max_ctx"], "kv_pos": STATE["kv"].pos}
 
 
+def _make_aux_decoder(max_tokens: int):
+    """Create a tiny ephemeral SparsePagedDecoder so short background requests (e.g. OpenCode
+    title generation / health probes) do NOT evict a large cached main-session KV prefix."""
+    dec_main = STATE["dec"]
+    kv_main = STATE["kv"]
+    aux_kv = SparsePagedKV(
+        kv_main.L,
+        kv_main.Hk,
+        kv_main.D,
+        max_tokens=max(256, max_tokens),
+        page_size=kv_main.P,
+        gpu_pages=min(32, max(8, (max_tokens // kv_main.P) + 2)),
+        top_k_pages=24,
+        sink_pages=2,
+        recent_pages=8,
+        device="cuda",
+        pin=False,
+    )
+    aux_dec = SparsePagedDecoder(
+        dec_main.model,
+        dec_main.rt,
+        aux_kv,
+        use_graph=False,
+        rescore_every=dec_main.rescore_every,
+        miss_skip_thresh=dec_main.miss_skip_thresh,
+        sub_ratio=dec_main.sub_ratio,
+    )
+    return aux_dec, aux_kv
+
+
+def _select_session(ids, max_new):
+    """Return (dec, kv, reuse, is_aux). Protects large cached KV sessions from short aux probes."""
+    dec, kv, cached = STATE["dec"], STATE["kv"], STATE["cached_ids"]
+    reuse = 0
+    while reuse < min(len(ids), len(cached)) and ids[reuse] == cached[reuse]:
+        reuse += 1
+    reuse = min(reuse, len(ids) - 1)
+    if len(cached) >= 4096 and len(ids) <= 3072 and reuse < 64:
+        aux_dec, aux_kv = _make_aux_decoder(len(ids) + max_new + 64)
+        return aux_dec, aux_kv, 0, True
+    if reuse == 0 and kv.pos > 0:
+        kv.clear()
+    return dec, kv, reuse, False
+
+
 @app.post("/v1/chat/completions")
 async def chat_completions(request: Request):
     body = await request.json()
@@ -170,29 +215,30 @@ async def chat_completions(request: Request):
 
     if not stream:
         with LOCK:
-            dec, kv, tok, stop = STATE["dec"], STATE["kv"], STATE["tok"], STATE["stop"]
+            tok, stop = STATE["tok"], STATE["stop"]
             ids = build_prompt_ids(messages, tools, max_new)
-            cached = STATE["cached_ids"]
-            reuse = 0
-            while reuse < min(len(ids), len(cached)) and ids[reuse] == cached[reuse]:
-                reuse += 1
-            reuse = min(reuse, len(ids) - 1)
-            if reuse == 0 and kv.pos > 0:
-                kv.clear()
-            with torch.no_grad():
-                print(f"[openai] START (non-stream) prompt={len(ids)} new={len(ids)-reuse} reused={reuse}", flush=True)
-                logits = dec.prefill(torch.tensor(ids[reuse:], dtype=torch.long), start=reuse, chunk=2048)
-                nxt = sample(logits, temp)
-                out_ids = []
-                for step in range(max_new):
-                    tid = nxt.item()
-                    if tid in stop:
-                        break
-                    out_ids.append(tid)
-                    if step < max_new - 1:
-                        nxt = sample(dec.next(nxt), temp)
-                torch.cuda.synchronize()
-            STATE["cached_ids"] = ids + out_ids
+            dec, kv, reuse, is_aux = _select_session(ids, max_new)
+            try:
+                with torch.no_grad():
+                    tag = "non-stream AUX" if is_aux else "non-stream"
+                    print(f"[openai] START ({tag}) prompt={len(ids)} new={len(ids)-reuse} reused={reuse}", flush=True)
+                    logits = dec.prefill(torch.tensor(ids[reuse:], dtype=torch.long), start=reuse, chunk=2048)
+                    nxt = sample(logits, temp)
+                    out_ids = []
+                    for step in range(max_new):
+                        tid = nxt.item()
+                        if tid in stop:
+                            break
+                        out_ids.append(tid)
+                        if step < max_new - 1:
+                            nxt = sample(dec.next(nxt), temp)
+                    torch.cuda.synchronize()
+                if not is_aux:
+                    STATE["cached_ids"] = ids + out_ids
+            finally:
+                if is_aux:
+                    del dec, kv
+                    torch.cuda.empty_cache()
             raw = tok.decode(out_ids, skip_special_tokens=True)
             clean, tcs = parse_tool_calls(raw)
             msg = {"role": "assistant", "content": clean if clean else None}
@@ -225,68 +271,69 @@ async def chat_completions(request: Request):
     def worker():
         try:
             with LOCK:
-                dec, kv, tok, stop = STATE["dec"], STATE["kv"], STATE["tok"], STATE["stop"]
+                tok, stop = STATE["tok"], STATE["stop"]
                 ids = build_prompt_ids(messages, tools, max_new)
-                cached = STATE["cached_ids"]
-                reuse = 0
-                while reuse < min(len(ids), len(cached)) and ids[reuse] == cached[reuse]:
-                    reuse += 1
-                reuse = min(reuse, len(ids) - 1)
-                if reuse == 0 and kv.pos > 0:
-                    kv.clear()
+                dec, kv, reuse, is_aux = _select_session(ids, max_new)
                 t_pre = time.perf_counter()
-                print(f"[openai] START (stream) prompt={len(ids)} new={len(ids)-reuse} reused={reuse}", flush=True)
-                with torch.no_grad():
-                    logits = dec.prefill(torch.tensor(ids[reuse:], dtype=torch.long), start=reuse, chunk=2048)
-                    nxt = sample(logits, temp)
-                    torch.cuda.synchronize()
-                    t0 = time.perf_counter()
-                    # Initial role chunk
-                    q.put(
-                        {
-                            "id": req_id,
-                            "object": "chat.completion.chunk",
-                            "created": created,
-                            "model": model_id,
-                            "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": None}],
-                        }
-                    )
-                    out_ids = []
-                    shown = ""
-                    buffering_tool = False
-                    for step in range(max_new):
-                        tid = nxt.item()
-                        if tid in stop:
-                            break
-                        out_ids.append(tid)
-                        s = tok.decode(out_ids, skip_special_tokens=True)
-                        if step < max_new - 1:
-                            nxt = sample(dec.next(nxt), temp)
-                        if "<tool_call>" in s:
-                            buffering_tool = True
-                            continue
-                        if not buffering_tool and not s.endswith("\ufffd"):
-                            # Hold back partial "<tool_call>" prefix if present at the tail
-                            safe_end = len(s)
-                            for k in range(1, min(11, len(s)) + 1):
-                                if "<tool_call>".startswith(s[-k:]):
-                                    safe_end = len(s) - k
-                                    break
-                            if safe_end > len(shown):
-                                delta = s[len(shown) : safe_end]
-                                shown = s[:safe_end]
-                                q.put(
-                                    {
-                                        "id": req_id,
-                                        "object": "chat.completion.chunk",
-                                        "created": created,
-                                        "model": model_id,
-                                        "choices": [{"index": 0, "delta": {"content": delta}, "finish_reason": None}],
-                                    }
-                                )
-                    torch.cuda.synchronize()
-                dt = max(time.perf_counter() - t0, 1e-6)
-                STATE["cached_ids"] = ids + out_ids
+                tag = "stream AUX" if is_aux else "stream"
+                print(f"[openai] START ({tag}) prompt={len(ids)} new={len(ids)-reuse} reused={reuse}", flush=True)
+                try:
+                    with torch.no_grad():
+                        logits = dec.prefill(torch.tensor(ids[reuse:], dtype=torch.long), start=reuse, chunk=2048)
+                        nxt = sample(logits, temp)
+                        torch.cuda.synchronize()
+                        t0 = time.perf_counter()
+                        # Initial role chunk
+                        q.put(
+                            {
+                                "id": req_id,
+                                "object": "chat.completion.chunk",
+                                "created": created,
+                                "model": model_id,
+                                "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": None}],
+                            }
+                        )
+                        out_ids = []
+                        shown = ""
+                        buffering_tool = False
+                        for step in range(max_new):
+                            tid = nxt.item()
+                            if tid in stop:
+                                break
+                            out_ids.append(tid)
+                            s = tok.decode(out_ids, skip_special_tokens=True)
+                            if step < max_new - 1:
+                                nxt = sample(dec.next(nxt), temp)
+                            if "<tool_call>" in s:
+                                buffering_tool = True
+                                continue
+                            if not buffering_tool and not s.endswith("\ufffd"):
+                                # Hold back partial "<tool_call>" prefix if present at the tail
+                                safe_end = len(s)
+                                for k in range(1, min(11, len(s)) + 1):
+                                    if "<tool_call>".startswith(s[-k:]):
+                                        safe_end = len(s) - k
+                                        break
+                                if safe_end > len(shown):
+                                    delta = s[len(shown) : safe_end]
+                                    shown = s[:safe_end]
+                                    q.put(
+                                        {
+                                            "id": req_id,
+                                            "object": "chat.completion.chunk",
+                                            "created": created,
+                                            "model": model_id,
+                                            "choices": [{"index": 0, "delta": {"content": delta}, "finish_reason": None}],
+                                        }
+                                    )
+                        torch.cuda.synchronize()
+                    dt = max(time.perf_counter() - t0, 1e-6)
+                    if not is_aux:
+                        STATE["cached_ids"] = ids + out_ids
+                finally:
+                    if is_aux:
+                        del dec, kv
+                        torch.cuda.empty_cache()
                 raw = tok.decode(out_ids, skip_special_tokens=True)
                 clean, tcs = parse_tool_calls(raw)
                 if not buffering_tool and len(raw) > len(shown):
