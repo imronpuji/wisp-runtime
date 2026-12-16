@@ -322,8 +322,8 @@ class SparsePagedDecoder:
         self.layers = list(model.model.layers)
         self.k = self.layers[0].mlp.top_k
         self.E = self.layers[0].mlp.E if hasattr(self.layers[0].mlp, "E") else cfg.num_experts
-        self.dev = model.model.embed_tokens.weight.device
-        self.dt = model.model.embed_tokens.weight.dtype
+        self.dev = model.model.norm.weight.device
+        self.dt = model.model.norm.weight.dtype
         self.miss_skip_thresh = float(miss_skip_thresh)
         self.sub_ratio = float(sub_ratio)
         self.cand_k = min(2 * self.k, self.E) if self.sub_ratio > 0 else self.k
