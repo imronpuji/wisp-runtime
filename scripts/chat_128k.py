@@ -346,11 +346,12 @@ def main():
         flush=True,
     )
     configure(rt, slots, "clock", "transfer", prefetch=True, vram_cap_gb=a.vram_gb)
-    dec = SparsePagedDecoder(model, rt, kv, miss_skip_thresh=0.10, sub_ratio=0.65)
-    # Warm Triton kernels once
+    dec = SparsePagedDecoder(model, rt, kv, use_graph=True, rescore_every=8, miss_skip_thresh=0.10, sub_ratio=0.65)
+    # Warm Triton kernels + capture CUDA graphs once on startup
     dummy = torch.tensor([1, 2, 3, 4], dtype=torch.long)
     nxt = dec.prefill(dummy, start=0).argmax(-1)
-    dec.next(nxt)
+    nxt = dec.next(nxt).argmax(-1)  # rescore step
+    dec.next(nxt)  # triggers CUDA graph capture!
     kv.clear()
     torch.cuda.synchronize()
 
