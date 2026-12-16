@@ -66,7 +66,7 @@ Details: [docs/architecture.md](docs/architecture.md).
 | CUDA-graph decode | measured; perplexity verified (7.653 vs 7.545 eager) |
 | Elastic context, INT8 KV (32K) & Sparse KV Paging (256K on 8 GB) | measured on GPU (+53% at 32K; 256K @ 6.89 tok/s, 16K NIAH PASS) |
 | gpt-oss-20b adapter | unit-tested on CPU, not yet run on a GPU; slow PyTorch path |
-| Comparison with llama.cpp (≤ 8 GB VRAM) | measured (WiSP 35.4 tok/s vs llama.cpp best 33.4 tok/s) |
+| Comparison with llama.cpp (≤ 8 GB VRAM) | measured (WiSP 40.1 tok/s [38.4 exact] vs llama.cpp best 33.4 tok/s; 4 GB @ 19.1 tok/s) |
 
 ## Project layout
 

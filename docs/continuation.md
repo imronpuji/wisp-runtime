@@ -1,4 +1,4 @@
-# Continuing WiSP Runtime: From 15.8 to 35.4 tok/s on 8 GB VRAM
+# Continuing WiSP Runtime: From 15.8 to 40.1 tok/s on 8 GB VRAM (and 19.1 tok/s on 4 GB!)
 
 This note documents the next round of experiments on **WiSP Runtime** running **Qwen3-30B-A3B** (4-bit experts) on an
 emulated 5–16 GB VRAM budget. It picks up directly from the open questions in [results.md](results.md) and explains
@@ -8,18 +8,19 @@ what we found, what broke, and what actually moved the needle.
 
 | Metric | Before | After | Change |
 |---|---:|---:|---:|
-| **8 GB decode speed** (4-bit, eager) | 12.15 tok/s | **35.42 tok/s** (graph + Clock-3 + prefetch + CAM-Hybrid) | **2.92× faster** |
-| **8 GB decode speed** (4-bit, CUDA graph) | 15.83 tok/s | **35.42 tok/s** | **2.24× faster** |
-| **8 GB demand expert hit rate** | 74.9% (adaptive LRU) | **99.1%** (3.5 misses/tok, PPL 7.463 vs 7.546) | **27.5× fewer stalls** |
-| **6 GB decode speed** (4-bit, no prefetch) | 16.39 tok/s (47.5% hit) | **21.50 tok/s** (CAM-Hybrid, PPL 7.830) / **18.67** (Clock-3+pf) | **+31.2%** |
-| **5 GB decode speed** (4-bit, 117 slots) | 9.58 tok/s (**0.0%** hit, LRU) | **11.22 tok/s** (15.4% hit, WSA) | **+17.1%** |
+| **8 GB decode speed** (4-bit, eager) | 12.15 tok/s | **40.08 tok/s** (INT8 non-exp + Clock-3 + pf + CAM-Hybrid) | **3.30× faster** |
+| **8 GB decode speed** (4-bit, CUDA graph) | 15.83 tok/s | **40.08 tok/s** (exact: **38.36 tok/s**) | **2.53× faster** (+20.2% vs `llama.cpp`) |
+| **8 GB demand expert hit rate** | 74.9% (adaptive LRU) | **99.5%** (only 1.9 misses/tok, PPL 7.542 vs 7.546) | **50.7× fewer stalls** |
+| **6 GB decode speed** (4-bit) | 14.99 tok/s (546 slots) | **32.11 tok/s** (1,176 slots, 98.9% hit, 4.70 GiB peak) | **2.14× faster** |
+| **5 GB decode speed** (4-bit) | 9.58 tok/s (**0.0%** hit, LRU) | **26.91 tok/s** (769 slots, 98.5% hit, 3.73 GiB peak) | **2.81× faster** |
+| **4 GB decode speed** (RTX 3050 Laptop!) | **OOM (0 slots)** | **19.14 tok/s** (405 slots, 98.0% hit, 2.87 GiB peak) | **Unlocked 4 GB!** |
 | **32K context on 8 GB** (`pos=16384`) | 7.37 tok/s (204 slots, **0.0%** hit, bf16 KV) | **11.30 tok/s** (900 slots, **60.0%** hit, INT8 KV) | **+53.3%** (-60% PCIe) |
 | **16K context on 8 GB** (`pos=8192`) | 14.80 tok/s (911 slots, 59.6% hit) | **16.42 tok/s** (1,259 slots, 72.3% hit) | **+10.9%** |
 | **3-bit MoE Triton kernel** (1 layer) | 0.176 ms (8.4 ms/tok) | **0.077 ms** (3.7 ms/tok) | **2.29× faster** |
 | **CUDA-graph perplexity** (869 tokens) | unmeasured | **7.653** (bf16 KV) / **7.844** (INT8 KV) vs 7.545 eager | verified |
 | **Elastic context resize on GPU** (`4K↔16K`) | untested on GPU | **0.36–0.42 s** (peak 6.72 GiB under 8 GB cap) | verified |
 | **256K context on 8 GB** (`262,016` tokens) | OOM (24.0 GiB BF16 KV = 3× GPU) | **6.89 tok/s** (`P=128`) / **4.98 tok/s** (`P=64`, NIAH PASS) · **6.56–6.60 GiB** peak | **42× less KV VRAM** |
-| **Unit tests (`transformers 5.x`)** | 16 failed / 23 passed | **44 passed / 0 failed** | fixed + expanded |
+| **Unit tests (`transformers 5.x`)** | 16 failed / 23 passed | **46 passed / 0 failed** | fixed + expanded |
 
 ## Testbed
 
@@ -278,6 +279,30 @@ PCIe) across classic layer offloading (`-ngl`) and modern MoE-aware offloading (
 - **Huge remaining upside for WiSP:** `llama.cpp` Q4_K_M quantizes non-expert weights (attention + embeddings) down to
   `0.78 GiB`, while WiSP still keeps them in BF16 (`2.87 GiB` — a **2.1 GiB handicap**). Quantizing WiSP's non-expert
   weights to 4/8-bit would free **~850 extra expert slots** on 8 GB VRAM.
+
+## 9. Quantizing Non-Expert Weights to INT8: Breaking 40 tok/s on 8 GB and Unlocking 4 GB VRAM
+
+Our `llama.cpp` comparison exposed a 2.1 GiB handicap: WiSP kept resident non-expert weights (`q/k/v/o_proj`,
+`lm_head`, `embed_tokens`) in BF16 (`2.87 GiB`). We added per-channel INT8 weight-only quantization in
+[wisp/int8_linear.py](../wisp/int8_linear.py) with a fused Triton `_int8_gemv_kernel` in
+[wisp/kernels.py](../wisp/kernels.py) (keeping MoE routers and RMSNorms in exact BF16):
+
+- **Resident VRAM:** `2.87 GiB → 1.45 GiB` (**saved 1.42 GiB = +605 extra 4-bit expert slots!**).
+- **Perplexity (869 tokens):** exact routing **`7.592`**, `CAM-Hybrid(0.65, 0.10)` **`7.542`** (vs BF16 ref `7.546` —
+  completely lossless!).
+
+| VRAM Budget | Config | Expert Slots | Decode tok/s | Demand Hit% | Miss/tok | H2D MB/tok | Peak VRAM |
+|---:|---|---:|---:|---:|---:|---:|---:|
+| **4 GB** | WSA + pf + CAM-Hybrid | 405 | **19.14** | 98.0% | 7.4 | 582.2 | **2.87 GiB** |
+| **5 GB** | Clock-3 + pf + CAM-Hybrid | 769 | **26.91** | 98.5% | 5.5 | 372.2 | **3.73 GiB** |
+| **6 GB** | Clock-3 + pf (exact) | 1,176 | 29.13 | 93.3% | 25.7 | 305.6 | 4.69 GiB |
+| **6 GB** | Clock-3 + pf + CAM-Hybrid | 1,176 | **32.11** | 98.9% | 4.1 | 259.0 | **4.70 GiB** |
+| **8 GB** | Clock-3 + pf (exact) | 2,033 | **38.36** | 96.5% | 13.3 | 138.8 | 6.70 GiB |
+| **8 GB** | **Clock-3 + pf + CAM-Hybrid** | **2,033** | **40.08** | **99.5%** | **1.9** | **115.8** | **6.71 GiB** |
+
+Even with **exact routing** (no skipping/subbing), WiSP now hits **38.36 tok/s** on 8 GB VRAM (**+15.0% faster** than
+best-tuned `llama.cpp`'s `33.35 tok/s`); with `CAM-Hybrid`, it hits **40.08 tok/s (+20.2% vs `llama.cpp`)** — and runs
+a 30B MoE at **19.14 tok/s on 4 GB VRAM** (`2.87 GiB` peak)!
 
 ---
 

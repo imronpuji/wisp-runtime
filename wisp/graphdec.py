@@ -70,7 +70,7 @@ class GraphDecoder:
         self.cand_k = min(2 * self.k, self.E) if self.sub_ratio > 0 else self.k
         self.min_keep = min_keep if min_keep is not None else max(1, self.k // 2)
         self.norm_topk = bool(getattr(self.layers[0].mlp, "norm_topk", True))
-        w = model.model.embed_tokens.weight
+        w = model.model.norm.weight
         self.dev, dt = w.device, w.dtype
         self.cuda = self.dev.type == "cuda"
         self.use_graph = use_graph and self.cuda

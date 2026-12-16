@@ -615,3 +615,43 @@ def paged_gqa_decode_int8(q, k_pool, v_pool, ks_pool, vs_pool, slots, tail_len, 
         num_warps=4,
     )
     return out
+
+
+# ---------------------------------------------------------------------------------------------
+# Fused INT8 weight-only GEMV for 1-token decode (attention projections & lm_head).
+# Reads int8 weights directly from HBM (2x less memory traffic than BF16 F.linear).
+# ---------------------------------------------------------------------------------------------
+@triton.jit
+def _int8_gemv_kernel(
+    x_ptr,
+    w_ptr,
+    s_ptr,
+    out_ptr,
+    N,
+    K: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    rows = pid * BLOCK_N + tl.arange(0, BLOCK_N)
+    rmask = rows < N
+    rows64 = rows.to(tl.int64)
+    cols = tl.arange(0, BLOCK_K)
+    acc = tl.zeros([BLOCK_N], dtype=tl.float32)
+    for k0 in range(0, K, BLOCK_K):
+        x = tl.load(x_ptr + k0 + cols).to(tl.float32)
+        w = tl.load(w_ptr + rows64[:, None] * K + k0 + cols[None, :], mask=rmask[:, None], other=0).to(tl.float32)
+        acc += tl.sum(w * x[None, :], axis=1)
+    sc = tl.load(s_ptr + rows, mask=rmask, other=0.0).to(tl.float32)
+    tl.store(out_ptr + rows, acc * sc, mask=rmask)
+
+
+def int8_gemv(x, w_q, scale, block_n=16, block_k=128):
+    """x: [K] bf16/fp16/fp32; w_q: [N, K] int8; scale: [N] fp16 -> [N] in x.dtype."""
+    N, K = w_q.shape
+    assert K % block_k == 0, f"K={K} must be divisible by {block_k}"
+    out = torch.empty((N,), dtype=x.dtype, device=x.device)
+    _int8_gemv_kernel[(triton.cdiv(N, block_n),)](
+        x.contiguous(), w_q, scale, out, N, K=K, BLOCK_N=block_n, BLOCK_K=block_k, num_warps=4
+    )
+    return out
