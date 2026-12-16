@@ -51,7 +51,9 @@ STATE = {
     "cached_ids": [],
 }
 
-TOOL_CALL_RE = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.DOTALL)
+TOOL_BLOCK_RE = re.compile(r"<tool_call>(.*?)</tool_call>", re.DOTALL)
+XML_FUNC_RE = re.compile(r"<function=([^\s>]+)>(.*?)</function>", re.DOTALL)
+XML_PARAM_RE = re.compile(r"<parameter=([^\s>]+)>(.*?)</parameter>", re.DOTALL)
 
 
 def sample(logits, temp, top_p=0.95, top_k=40):
@@ -99,12 +101,44 @@ def normalize_messages(messages):
     return out
 
 
-def parse_tool_calls(text: str):
-    """Extract Qwen3 <tool_call>{...}</tool_call> blocks into OpenAI tool_calls list + clean remaining text."""
-    calls = []
-    for m in TOOL_CALL_RE.finditer(text):
+def _parse_xml_param_val(val: str):
+    """Strip single leading/trailing newline from Qwen3-Coder XML parameter and parse JSON literals if valid."""
+    if val.startswith("\n"):
+        val = val[1:]
+    if val.endswith("\n"):
+        val = val[:-1]
+    s = val.strip()
+    if s in ("true", "false", "null") or (s and s[0] in "[{"):
         try:
-            obj = json.loads(m.group(1))
+            return json.loads(s)
+        except Exception:
+            pass
+    return val
+
+
+def parse_tool_calls(text: str):
+    """Extract Qwen3 JSON OR Qwen3-Coder XML <tool_call>...</tool_call> blocks into OpenAI tool_calls."""
+    calls = []
+    for m in TOOL_BLOCK_RE.finditer(text):
+        body = m.group(1).strip()
+        # 1. Qwen3-Coder XML format: <function=name><parameter=k>v</parameter></function>
+        fm = XML_FUNC_RE.search(body)
+        if fm:
+            name = fm.group(1).strip()
+            args = {}
+            for pm in XML_PARAM_RE.finditer(fm.group(2)):
+                args[pm.group(1).strip()] = _parse_xml_param_val(pm.group(2))
+            calls.append(
+                {
+                    "id": f"call_{uuid.uuid4().hex[:12]}",
+                    "type": "function",
+                    "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)},
+                }
+            )
+            continue
+        # 2. Qwen3 JSON format: {"name": ..., "arguments": {...}}
+        try:
+            obj = json.loads(body)
             name = obj.get("name", "")
             args = obj.get("arguments", {})
             if not isinstance(args, str):
@@ -118,7 +152,7 @@ def parse_tool_calls(text: str):
             )
         except Exception:
             continue
-    clean = TOOL_CALL_RE.sub("", text).strip() if calls else text
+    clean = TOOL_BLOCK_RE.sub("", text).strip() if calls else text
     return clean, calls
 
 
@@ -207,7 +241,8 @@ KV_CACHE_DIR = os.environ.get("WISP_KV_CACHE_DIR", "/dev/shm/wisp_kv_cache")
 
 
 def _prefix_key(ids) -> str:
-    return hashlib.sha256(",".join(map(str, ids[:256])).encode()).hexdigest()[:16]
+    tag = os.path.basename(os.path.normpath(STATE.get("model_dir", "")))
+    return hashlib.sha256((tag + ":" + ",".join(map(str, ids[:256]))).encode()).hexdigest()[:16]
 
 
 def _maybe_restore_snapshot(kv, ids, cur_reuse: int) -> int:
@@ -535,6 +570,7 @@ def main():
     STATE["tok"] = tok
     STATE["stop"] = {tok.convert_tokens_to_ids("<|im_end|>"), tok.eos_token_id}
     STATE["model_id"] = a.model_id
+    STATE["model_dir"] = a.model_dir
     STATE["max_ctx"] = a.max_ctx
     print(f"[openai] OpenAI API ready on http://127.0.0.1:{a.port}/v1", flush=True)
     uvicorn.run(app, host="127.0.0.1", port=a.port, log_level="warning")
