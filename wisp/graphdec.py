@@ -41,10 +41,22 @@ def _quant_kv(t):
 
 
 class GraphDecoder:
-    def __init__(self, model, rt=None, tmax=2048, use_graph=True, kv_bits=16):
+    def __init__(
+        self,
+        model,
+        rt=None,
+        tmax=2048,
+        use_graph=True,
+        kv_bits=16,
+        miss_skip_thresh=0.0,
+        sub_ratio=0.0,
+        min_keep=None,
+    ):
         assert kv_bits in (8, 16), f"unsupported kv_bits={kv_bits}"
         self.model, self.rt = model, rt
         self.kv_bits = kv_bits
+        self.miss_skip_thresh = float(miss_skip_thresh)
+        self.sub_ratio = float(sub_ratio)
         cfg = model.config
         self.L, self.H = cfg.num_hidden_layers, cfg.hidden_size
         self.Hq, self.Hk = cfg.num_attention_heads, cfg.num_key_value_heads
@@ -55,6 +67,9 @@ class GraphDecoder:
         assert all(hasattr(l.mlp, "top_k") for l in self.layers), "GraphDecoder needs an all-MoE model"
         self.k = self.layers[0].mlp.top_k
         self.E = self.layers[0].mlp.E if hasattr(self.layers[0].mlp, "E") else cfg.num_experts
+        self.cand_k = min(2 * self.k, self.E) if self.sub_ratio > 0 else self.k
+        self.min_keep = min_keep if min_keep is not None else max(1, self.k // 2)
+        self.norm_topk = bool(getattr(self.layers[0].mlp, "norm_topk", True))
         w = model.model.embed_tokens.weight
         self.dev, dt = w.device, w.dtype
         self.cuda = self.dev.type == "cuda"
@@ -68,7 +83,8 @@ class GraphDecoder:
         self.hm = torch.zeros(1, 1, self.H, **d)  # residual stream after attention
         self.xn = torch.zeros(1, 1, self.H, **d)  # MoE input
         self.prefetch = bool(rt is not None and getattr(rt, "prefetch", False))
-        self.row = torch.zeros(1, (3 if self.prefetch else 2) * self.k, dtype=torch.float32, device=self.dev)
+        row_len = 2 * self.cand_k + (self.k if self.prefetch else 0)
+        self.row = torch.zeros(1, row_len, dtype=torch.float32, device=self.dev)
         self.logits = torch.zeros(1, cfg.vocab_size, **d)
         self.meta_dev = torch.zeros(2 * self.k, dtype=torch.float32, device=self.dev)
         self.meta_host = torch.zeros(2 * self.k, dtype=torch.float32, pin_memory=self.cuda)
@@ -217,10 +233,11 @@ class GraphDecoder:
         hm = h + at.o_proj(o.reshape(1, 1, Hq * D))
         xn2 = L.post_attention_layernorm(hm)
         rw = F.softmax(blk.gate(xn2.view(1, H)), dim=1, dtype=torch.float32)
-        rw, sel = torch.topk(rw, k, dim=-1)
-        if blk.norm_topk:
+        ck = self.cand_k
+        rw, sel = torch.topk(rw, ck, dim=-1)
+        if blk.norm_topk and ck == k:
             rw = rw / rw.sum(dim=-1, keepdim=True)
-        rw = rw.to(xn2.dtype)  # same rounding as the eager path
+            rw = rw.to(xn2.dtype)  # same rounding as the eager path
         parts = [sel.float(), rw.float()]
         if self.prefetch:
             ng = getattr(blk, "next_gate", None)
@@ -256,19 +273,92 @@ class GraphDecoder:
 
     # ---------------------------------------------------------------- host side of one layer
     def _prepare(self, i, row):
-        rt, cache, k = self.rt, self.rt.cache, self.k
+        rt, cache, k, ck = self.rt, self.rt.cache, self.k, self.cand_k
         ex = [int(v) for v in row[:k]]
+        wt = list(row[ck : ck + k])
         base = i * self.E
+        st = rt.stats
+        st["layer_calls"] += 1
+
+        if self.sub_ratio > 0.0 or self.miss_skip_thresh > 0.0:
+            # Cache-Aware Miss Substitution (CAM-Sub) and/or Miss-Only Contribution Skipping (CAM-Skip)
+            core = cache.core
+            raw_sum = sum(wt) or 1.0
+            norm_wt = [w / raw_sum for w in wt] if ck > k else wt
+            active = [True] * k
+            kept = k
+
+            # Candidate resident backups from ranks k..ck-1 (already sorted descending by router prob)
+            backups = []
+            if self.sub_ratio > 0.0 and ck > k:
+                chosen_set = set(ex)
+                for idx in range(k, ck):
+                    ce = int(row[idx])
+                    if ce not in chosen_set and core.lookup(base + ce) is not None:
+                        backups.append((ce, row[ck + idx]))
+
+            b_used = [False] * len(backups)
+            # Process from lowest-weight expert up to rank 1 (never skip/substitute rank 0!)
+            for j in range(k - 1, 0, -1):
+                if core.lookup(base + ex[j]) is not None:
+                    continue  # cache HIT -> always keep (compute is ~free)
+                # Cache MISS: first try substituting a close resident backup
+                replaced = False
+                if backups:
+                    thresh_p = self.sub_ratio * wt[j]
+                    for bi, (ce, cp) in enumerate(backups):
+                        if not b_used[bi] and cp >= thresh_p:
+                            ex[j] = ce
+                            wt[j] = cp
+                            b_used[bi] = True
+                            st["sub_misses"] = st.get("sub_misses", 0) + 1
+                            replaced = True
+                            break
+                if replaced:
+                    continue
+                # Next try CAM-Skip if contribution is below threshold
+                if self.miss_skip_thresh > 0.0 and kept > self.min_keep and norm_wt[j] < self.miss_skip_thresh:
+                    active[j] = False
+                    wt[j] = 0.0
+                    kept -= 1
+                    st["skipped_misses"] = st.get("skipped_misses", 0) + 1
+
+            # Renormalize active weights if norm_topk (or if any expert was substituted/skipped)
+            if self.norm_topk:
+                s_w = sum(w for w, a in zip(wt, active, strict=True) if a)
+                if s_w > 0.0:
+                    wt = [w / s_w if a else 0.0 for w, a in zip(wt, active, strict=True)]
+
+            act_idx = [j for j in range(k) if active[j]]
+            act_keys = [base + ex[j] for j in act_idx]
+            act_slots = cache.ensure(act_keys)
+            fallback_slot = act_slots[0]
+            slots = [fallback_slot] * k
+            for pos_a, j in enumerate(act_idx):
+                slots[j] = act_slots[pos_a]
+            if rt.recorder is not None:
+                import numpy as np
+
+                rt.recorder.append((i, np.array([ex])))
+            hn = self.meta_host.numpy()
+            hn[:k] = slots
+            hn[k:] = wt
+            self.meta_dev.copy_(self.meta_host, non_blocking=True)
+            st["gpu_experts"] += kept
+            if self.prefetch and i < self.L - 1:
+                nb = (i + 1) * self.E
+                pf_off = 2 * ck
+                st["prefetched"] += cache.prefetch([nb + int(e) for e in set(row[pf_off : pf_off + k])], list(act_slots))
+            return
+
         if rt.recorder is not None:
             import numpy as np
 
             rt.recorder.append((i, np.array([ex])))
-        st = rt.stats
-        st["layer_calls"] += 1
         slots = cache.ensure([base + e for e in ex])
         hn = self.meta_host.numpy()
         hn[:k] = slots
-        hn[k:] = row[k : 2 * k]
+        hn[k:] = wt
         self.meta_dev.copy_(self.meta_host, non_blocking=True)  # ordered before the next replay on this stream
         st["gpu_experts"] += k
         if self.prefetch and i < self.L - 1:
@@ -284,8 +374,9 @@ class GraphDecoder:
     def capture(self):
         rt, k = self.rt, self.k
         self.prefetch = bool(getattr(rt, "prefetch", False))
-        if self.row.shape[1] != (3 if self.prefetch else 2) * k:
-            self.row = torch.zeros(1, (3 if self.prefetch else 2) * k, dtype=torch.float32, device=self.dev)
+        row_len = 2 * self.cand_k + (k if self.prefetch else 0)
+        if self.row.shape[1] != row_len:
+            self.row = torch.zeros(1, row_len, dtype=torch.float32, device=self.dev)
         self.graphs = None
         # the warm-up below really executes the segments, which writes K/V at `ctl[1]`: aim it at the last slot and put
         # whatever was there back, so capturing in the middle of a conversation cannot corrupt the loaded context

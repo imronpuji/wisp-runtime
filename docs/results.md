@@ -161,3 +161,15 @@ Live elastic context resizing (`4K → 8K → 16K → 4K`) was verified on GPU u
 Rewriting `_gate_up_kernel3` and `_down_sum_kernel3` in `wisp/kernels.py` to unpack 8 codes from 3 contiguous bytes
 (`BLOCK_R=32` / `8×` smaller register tile) cut single-layer MoE decode latency (`fused_bench.py`) from
 **0.176 ms/layer** to **0.077 ms/layer (2.29× faster)**, making 3-bit faster than 4-bit (**0.084 ms/layer**).
+
+### Cache-Aware Miss Skipping & Substitution (CAM-Skip / CAM-Sub / CAM-Hybrid)
+
+Measured with `scripts/bench_cam_pareto.py` (4-bit, CUDA graphs, speed on 6 prompts × 64 tokens + PPL on 12 prompts /
+869 tokens). Full tables in [docs/continuation.md](continuation.md):
+
+- **6 GB VRAM (LRU, no prefetch):** baseline **16.39 tok/s** (PPL `7.546`, `47.5%` hit) → `CAM-Hybrid(0.75, 0.08)`
+  reaches **21.50 tok/s (+31.2%)** at PPL `7.830` (`63.0%` hit), strictly Pareto-dominating both pure `CAM-Skip`
+  (`skip=0.08`: `19.66 tok/s`, PPL `8.186`) and pure `CAM-Sub` (`sub=0.50`: `21.22 tok/s`, PPL `7.902`).
+- **8 GB VRAM (Clock-3 + speculative prefetch):** baseline **31.82 tok/s** (PPL `7.546`, `94.0%` hit, `22.8` misses/tok)
+  → `CAM-Hybrid(0.65, 0.10)` reaches **35.42 tok/s** (**2.24×** over baseline CUDA-graph `15.83 tok/s`) with **99.1%**
+  demand hit rate (`3.5` misses/tok, `214.8 MB/tok` H2D) and PPL **7.463** (no degradation).

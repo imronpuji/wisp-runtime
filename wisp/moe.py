@@ -36,7 +36,16 @@ class Runtime:
             torch.set_num_threads(cpu_threads)
 
     def reset_stats(self):
-        self.stats = dict(layer_calls=0, cpu_experts=0, gpu_experts=0, cpu_time=0.0, admitted=0, prefetched=0)
+        self.stats = dict(
+            layer_calls=0,
+            cpu_experts=0,
+            gpu_experts=0,
+            cpu_time=0.0,
+            admitted=0,
+            prefetched=0,
+            skipped_misses=0,
+            sub_misses=0,
+        )
 
 
 def _mlp(x, W3, I, H):

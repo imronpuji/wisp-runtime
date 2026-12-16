@@ -174,3 +174,48 @@ def test_cachecore_clock_policy():
     slots, loads = c.ensure([14, 15])  # should evict 12, 13 (ref=0) before 10, 11
     assert len(loads) == 2
     assert c.lookup(10) is not None and c.lookup(11) is not None
+
+
+def test_cam_skip_and_sub_logic():
+    """Verify CAM-Skip and CAM-Sub avoid misses on low-weight / substitutable experts while keeping weights normalized."""
+    from wisp.cache_core import CacheCore
+
+    class DummyCache:
+        def __init__(self, resident):
+            self.core = CacheCore(16, "lru")
+            self.core.ensure(resident)
+            self.ensured = []
+
+        def ensure(self, keys):
+            self.ensured.append(list(keys))
+            slots, _ = self.core.ensure(keys)
+            return slots
+
+    class DummyRT:
+        def __init__(self, resident):
+            self.cache = DummyCache(resident)
+            self.recorder = None
+            self.prefetch = False
+            self.stats = dict(layer_calls=0, gpu_experts=0, prefetched=0, skipped_misses=0, sub_misses=0)
+
+    model = _tiny()
+    # Experts 0 and 2 are resident; expert 1 is a miss (low weight), expert 3 is a resident backup
+    rt = DummyRT(resident=[0, 2, 3])
+    dec = GraphDecoder(model, rt, tmax=64, use_graph=False, miss_skip_thresh=0.15, sub_ratio=0.8, min_keep=1)
+    # cand_k = 4 (2 * k where k=2); top-2 = [0 (hit, 0.8), 1 (miss, 0.1)], backups = [3 (hit, 0.085), 4 (miss, 0.015)]
+    row = [0.0, 1.0, 3.0, 4.0, 0.8, 0.1, 0.085, 0.015]
+    dec._prepare(0, row)
+    assert rt.stats["sub_misses"] == 1 and rt.stats["skipped_misses"] == 0
+    assert rt.cache.ensured[-1] == [0, 3]  # substituted miss 1 -> resident 3!
+    w = dec.meta_host[2:].tolist()
+    assert abs(sum(w) - 1.0) < 1e-5
+
+    # Now test CAM-Skip when backup is too weak (0.05 < 0.8 * 0.1)
+    rt2 = DummyRT(resident=[0, 2, 3])
+    dec2 = GraphDecoder(model, rt2, tmax=64, use_graph=False, miss_skip_thresh=0.15, sub_ratio=0.8, min_keep=1)
+    row2 = [0.0, 1.0, 3.0, 4.0, 0.8, 0.1, 0.05, 0.05]
+    dec2._prepare(0, row2)
+    assert rt2.stats["sub_misses"] == 0 and rt2.stats["skipped_misses"] == 1
+    assert rt2.cache.ensured[-1] == [0]  # skipped miss 1!
+    w2 = dec2.meta_host[2:].tolist()
+    assert abs(w2[0] - 1.0) < 1e-5 and w2[1] == 0.0
