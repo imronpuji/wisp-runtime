@@ -122,6 +122,30 @@ class SparsePagedKV:
         self.free_slots = [list(range(self.gpu_pages - 1, 0, -1)) for _ in range(self.L)]
         self.reset_stats()
 
+    def truncate(self, new_pos: int):
+        """Safely rewind KV cache to `new_pos <= self.pos` without corrupting tail slot 0 or Quest bounds."""
+        if new_pos >= self.pos:
+            return
+        if new_pos <= 0:
+            self.clear()
+            return
+        P = self.P
+        pid = new_pos // P
+        in_p = new_pos % P
+        old_pid = self.pos // P
+        for l in range(self.L):
+            if pid < old_pid and in_p > 0:
+                self.gpu_rows[l][0].copy_(self.host_pool[l, pid])
+            drop = [p for p in self.page2slot[l] if p >= pid]
+            for p in drop:
+                s = self.page2slot[l].pop(p)
+                self.slot2page[l][s] = -1
+                self.free_slots[l].append(s)
+        reset_from = pid if in_p == 0 else pid + 1
+        self.k_min[:, :, reset_from:, :].fill_(1e4)
+        self.k_max[:, :, reset_from:, :].fill_(-1e4)
+        self.pos = new_pos
+
     @property
     def gpu_bytes(self):
         return self.k_min.numel() * self.k_min.element_size() * 2 + self.gpu_pool.numel()

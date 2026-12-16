@@ -184,8 +184,8 @@ def _make_aux_decoder(max_tokens: int):
         kv_main.D,
         max_tokens=aligned_max,
         page_size=P,
-        gpu_pages=min(32, max(8, (aligned_max // P) + 2)),
-        top_k_pages=24,
+        gpu_pages=max(32, min(64, (aligned_max // P) + 2)),
+        top_k_pages=16,
         sink_pages=2,
         recent_pages=8,
         device="cuda",
@@ -262,6 +262,10 @@ def _select_session(ids, max_new):
     reuse = _maybe_restore_snapshot(kv, ids, reuse)
     if reuse == 0 and kv.pos > 0:
         kv.clear()
+    elif reuse < kv.pos:
+        # Align rewind to a clean page boundary so tail slot 0 and Quest bounds are 100% exact
+        reuse = (reuse // kv.P) * kv.P
+        kv.truncate(reuse)
     return dec, kv, reuse, False
 
 
