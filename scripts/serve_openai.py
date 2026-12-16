@@ -180,7 +180,8 @@ async def chat_completions(request: Request):
             if reuse == 0 and kv.pos > 0:
                 kv.clear()
             with torch.no_grad():
-                logits = dec.prefill(torch.tensor(ids[reuse:], dtype=torch.long), start=reuse, chunk=512)
+                print(f"[openai] START (non-stream) prompt={len(ids)} new={len(ids)-reuse} reused={reuse}", flush=True)
+                logits = dec.prefill(torch.tensor(ids[reuse:], dtype=torch.long), start=reuse, chunk=2048)
                 nxt = sample(logits, temp)
                 out_ids = []
                 for step in range(max_new):
@@ -234,8 +235,9 @@ async def chat_completions(request: Request):
                 if reuse == 0 and kv.pos > 0:
                     kv.clear()
                 t_pre = time.perf_counter()
+                print(f"[openai] START (stream) prompt={len(ids)} new={len(ids)-reuse} reused={reuse}", flush=True)
                 with torch.no_grad():
-                    logits = dec.prefill(torch.tensor(ids[reuse:], dtype=torch.long), start=reuse, chunk=512)
+                    logits = dec.prefill(torch.tensor(ids[reuse:], dtype=torch.long), start=reuse, chunk=2048)
                     nxt = sample(logits, temp)
                     torch.cuda.synchronize()
                     t0 = time.perf_counter()
@@ -343,7 +345,11 @@ async def chat_completions(request: Request):
 
     def gen():
         while True:
-            ev = q.get()
+            try:
+                ev = q.get(timeout=3.0)
+            except queue.Empty:
+                yield ": keepalive\n\n"
+                continue
             if ev is None:
                 yield "data: [DONE]\n\n"
                 break
