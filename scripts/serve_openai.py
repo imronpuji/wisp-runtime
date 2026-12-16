@@ -66,6 +66,8 @@ def normalize_messages(messages):
     out = []
     for m in messages:
         role = m.get("role", "user")
+        if role == "developer":
+            role = "system"
         content = m.get("content", "")
         if isinstance(content, list):
             parts = []
@@ -127,8 +129,21 @@ def build_prompt_ids(messages, tools, max_new):
         kw["tools"] = tools
     try:
         text = tok.apply_chat_template(norm, **kw)
-    except Exception:
+    except Exception as e:
+        print(f"[openai] WARN apply_chat_template with tools failed ({e}); injecting Qwen3 <tools> block", flush=True)
         kw.pop("tools", None)
+        if tools:
+            tool_block = (
+                "\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\n"
+                "You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n"
+                + "\n".join(json.dumps(t, ensure_ascii=False) for t in tools)
+                + "\n</tools>\n\nFor each function call, return a json object with function name and arguments "
+                'within <tool_call></tool_call> XML tags:\n<tool_call>\n{"name": <function-name>, "arguments": <args-json-object>}\n</tool_call>'
+            )
+            if norm and norm[0]["role"] == "system":
+                norm[0] = {**norm[0], "content": norm[0]["content"] + tool_block}
+            else:
+                norm = [{"role": "system", "content": tool_block.strip()}] + norm
         text = tok.apply_chat_template(norm, **kw)
     ids = tok(text).input_ids[-(STATE["max_ctx"] - max_new - 16) :]
     return ids
@@ -160,13 +175,15 @@ def _make_aux_decoder(max_tokens: int):
     title generation / health probes) do NOT evict a large cached main-session KV prefix."""
     dec_main = STATE["dec"]
     kv_main = STATE["kv"]
+    P = kv_main.P
+    aligned_max = ((max(256, max_tokens) + P - 1) // P) * P
     aux_kv = SparsePagedKV(
         kv_main.L,
         kv_main.Hk,
         kv_main.D,
-        max_tokens=max(256, max_tokens),
-        page_size=kv_main.P,
-        gpu_pages=min(32, max(8, (max_tokens // kv_main.P) + 2)),
+        max_tokens=aligned_max,
+        page_size=P,
+        gpu_pages=min(32, max(8, (aligned_max // P) + 2)),
         top_k_pages=24,
         sink_pages=2,
         recent_pages=8,
