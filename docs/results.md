@@ -197,10 +197,15 @@ Machine C:
 - WiSP Runtime (Clock-3 + Prefetch, exact routing, 6.62 GiB): **31.82 tok/s**
 - WiSP Runtime (Clock-3 + Prefetch + `CAM-Hybrid(0.65, 0.10)`, 6.62 GiB): **35.42 tok/s** (**+6.2%** over best-tuned
   `llama.cpp` ≤ 8 GB, PPL `7.463` vs `7.546`).
-- WiSP Runtime + **INT8 Non-Expert Weights** (`2.87 → 1.45 GiB`, +605 slots, `scripts/bench_int8_nonexperts.py`):
-  - **8 GB** (`2,033` slots, `6.71 GiB` peak): **38.36 tok/s** (exact, `+15.0%` vs `llama.cpp`, PPL `7.592`) /
+- WiSP Runtime + **INT8 Non-Expert Weights** (`2.87 → 1.45 GiB`, +605 slots at 4-bit, `scripts/bench_int8_nonexperts.py`):
+  - **4-bit, 8 GB** (`2,033` slots, `6.71 GiB` peak): **38.36 tok/s** (exact, `+15.0%` vs `llama.cpp`, PPL `7.592`) /
     **40.08 tok/s** (`CAM-Hybrid`, `+20.2%` vs `llama.cpp`, `99.5%` hit, `1.9` misses/tok, PPL `7.542`).
-  - **6 GB** (`1,176` slots, `4.70 GiB` peak): **32.11 tok/s** (`98.9%` hit).
-  - **5 GB** (`769` slots, `3.73 GiB` peak): **26.91 tok/s** (`98.5%` hit).
-  - **4 GB** (`405` slots, `2.87 GiB` peak): **19.14 tok/s** (`98.0%` hit; previously OOM). Full table in
-    [docs/continuation.md](continuation.md).
+  - **4-bit, 4–6 GB**: `4 GB: 19.14` (`2.87 GiB` peak) | `5 GB: 26.91` | `6 GB: 32.11 tok/s`.
+  - **3-bit, 4–8 GB** (`11.0 GiB` host RAM, vectorized 3-bit kernel, PPL `8.951` exact / `8.979` hyb):
+    - `4 GB` (530 slots, `2.97 GiB` peak): **26.32 tok/s** (`98.2%` hit)
+    - `5 GB` (1,006 slots, `3.83 GiB` peak): **35.82 tok/s** (`98.7%` hit — beats 8 GB `llama.cpp`!)
+    - `6 GB` (1,538 slots, `4.80 GiB` peak): **38.51 tok/s** (exact) / **40.06 tok/s** (`CAM-Hybrid`, `99.2%` hit)
+    - `8 GB` (2,658 slots, `6.81 GiB` peak): **47.77 tok/s** (exact) / **47.86 tok/s** (`CAM-Hybrid`, `99.7%` hit,
+      `1.1` misses/tok, `+43.5%` vs `llama.cpp`!)
+    - **256K context (`262,016` tokens) on 8 GB** (`2,539` slots = 41.3%, `6.56 GiB` peak): **8.15 tok/s** (`99.6%`
+      expert hit, `100%` KV page hit). Full tables in [docs/continuation.md](continuation.md).

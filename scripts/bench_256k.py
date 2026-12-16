@@ -56,26 +56,34 @@ def main():
     ap.add_argument("--max-ctx", type=int, default=262144)
     ap.add_argument("--niah-tokens", type=int, default=16000)
     ap.add_argument("--n-new", type=int, default=64)
+    ap.add_argument("--int8-nonexperts", action="store_true")
+    ap.add_argument("--page-size", type=int, default=64)
+    ap.add_argument("--skip-niah", action="store_true")
     ap.add_argument("--model-dir", default=os.environ.get("WISP_MODEL"))
     ap.add_argument("--out", default="results/sparse_kv_256k.jsonl")
     a = ap.parse_args()
 
     os.makedirs(os.path.dirname(a.out) or ".", exist_ok=True)
     model, cfg, rt, tok = runner.setup(a.model_dir, a.bits, cpu_threads=12)
+    if a.int8_nonexperts:
+        from wisp.int8_linear import quantize_nonexperts_int8
+
+        quantize_nonexperts_int8(model)
     nonexp = nbytes_of(model)
 
-    # Allocate the FULL 256K SparsePagedKV (CPU pinned INT8 store + GPU Quest index + 64-page GPU cache)
+    # Allocate the FULL 256K SparsePagedKV (CPU pinned INT8 store + GPU Quest index + GPU cache)
     t0 = time.time()
+    p = a.page_size
     kv = SparsePagedKV(
         cfg.num_hidden_layers,
         cfg.num_key_value_heads,
         getattr(cfg, "head_dim", cfg.hidden_size // cfg.num_attention_heads),
         max_tokens=a.max_ctx,
-        page_size=64,
-        gpu_pages=96,
-        top_k_pages=48,
-        sink_pages=2,
-        recent_pages=8,
+        page_size=p,
+        gpu_pages=64 if p == 128 else 96,
+        top_k_pages=24 if p == 128 else 48,
+        sink_pages=1 if p == 128 else 2,
+        recent_pages=4 if p == 128 else 8,
         device="cuda",
         pin=True,
     )
@@ -98,50 +106,51 @@ def main():
     dec = SparsePagedDecoder(model, rt, kv, miss_skip_thresh=0.10, sub_ratio=0.65)
 
     # ---- 1. Real Needle-in-a-Haystack at 16K context ----
-    print(f"\n=== 1. Real Needle-in-a-Haystack ({a.niah_tokens:,} tokens, passkey=739412 at 50% depth) ===", flush=True)
-    niah_ids = make_niah_prompt(tok, "data/prompts.jsonl", target_tokens=a.niah_tokens, passkey="739412", depth=0.5)
-    print(f"[niah] prompt length = {niah_ids.numel():,} tokens ({niah_ids.numel()//128} pages > 64 GPU pages -> needle evicted to CPU RAM!)", flush=True)
-    torch.cuda.reset_peak_memory_stats()
-    t0 = time.perf_counter()
-    logits = dec.prefill(niah_ids, start=0, chunk=512)
-    nxt = logits.argmax(-1)
-    torch.cuda.synchronize()
-    prefill_s = time.perf_counter() - t0
-    kv.reset_stats()
-    ap_snap = runner.snap(rt)
-    t1 = time.perf_counter()
-    out_ids = []
-    stop = {tok.convert_tokens_to_ids("<|im_end|>"), tok.eos_token_id}
-    for _ in range(32):
-        tid = nxt.item()
-        if tid in stop:
-            break
-        out_ids.append(tid)
-        nxt = dec.next(nxt).argmax(-1)
-    torch.cuda.synchronize()
-    dt = time.perf_counter() - t1
-    answer = tok.decode(out_ids, skip_special_tokens=True).strip()
-    passed = "739412" in answer
-    print(
-        f"[niah] prefill={prefill_s:.1f}s | decode={len(out_ids)/max(dt,1e-6):.2f} tok/s | "
-        f"peak={torch.cuda.max_memory_allocated()/GIB:.2f} GiB | answer={answer!r} | RECALL={'PASS' if passed else 'FAIL'}",
-        flush=True,
-    )
-    with open(a.out, "a") as f:
-        f.write(
-            json.dumps(
-                dict(
-                    test="niah",
-                    tokens=int(niah_ids.numel()),
-                    answer=answer,
-                    passed=passed,
-                    prefill_s=prefill_s,
-                    decode_tok_s=len(out_ids) / max(dt, 1e-6),
-                    peak_vram_gib=torch.cuda.max_memory_allocated() / GIB,
-                )
-            )
-            + "\n"
+    if not a.skip_niah:
+        print(f"\n=== 1. Real Needle-in-a-Haystack ({a.niah_tokens:,} tokens, passkey=739412 at 50% depth) ===", flush=True)
+        niah_ids = make_niah_prompt(tok, "data/prompts.jsonl", target_tokens=a.niah_tokens, passkey="739412", depth=0.5)
+        print(f"[niah] prompt length = {niah_ids.numel():,} tokens ({niah_ids.numel()//p} pages -> needle evicted to CPU RAM!)", flush=True)
+        torch.cuda.reset_peak_memory_stats()
+        t0 = time.perf_counter()
+        logits = dec.prefill(niah_ids, start=0, chunk=512)
+        nxt = logits.argmax(-1)
+        torch.cuda.synchronize()
+        prefill_s = time.perf_counter() - t0
+        kv.reset_stats()
+        ap_snap = runner.snap(rt)
+        t1 = time.perf_counter()
+        out_ids = []
+        stop = {tok.convert_tokens_to_ids("<|im_end|>"), tok.eos_token_id}
+        for _ in range(32):
+            tid = nxt.item()
+            if tid in stop:
+                break
+            out_ids.append(tid)
+            nxt = dec.next(nxt).argmax(-1)
+        torch.cuda.synchronize()
+        dt = time.perf_counter() - t1
+        answer = tok.decode(out_ids, skip_special_tokens=True).strip()
+        passed = "739412" in answer
+        print(
+            f"[niah] prefill={prefill_s:.1f}s | decode={len(out_ids)/max(dt,1e-6):.2f} tok/s | "
+            f"peak={torch.cuda.max_memory_allocated()/GIB:.2f} GiB | answer={answer!r} | RECALL={'PASS' if passed else 'FAIL'}",
+            flush=True,
         )
+        with open(a.out, "a") as f:
+            f.write(
+                json.dumps(
+                    dict(
+                        test="niah",
+                        tokens=int(niah_ids.numel()),
+                        answer=answer,
+                        passed=passed,
+                        prefill_s=prefill_s,
+                        decode_tok_s=len(out_ids) / max(dt, 1e-6),
+                        peak_vram_gib=torch.cuda.max_memory_allocated() / GIB,
+                    )
+                )
+                + "\n"
+            )
 
     # ---- 2. Ultra-Long Context Decode Scaling: 32K, 64K, 128K, 256K (262,144 tokens!) ----
     print(f"\n=== 2. Ultra-Long Context Decode Scaling on {a.vram_gb} GB VRAM (32K -> 256K) ===", flush=True)
