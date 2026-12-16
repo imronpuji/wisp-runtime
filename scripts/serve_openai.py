@@ -6,7 +6,7 @@ Supports:
   - 128K context on 8 GB VRAM via CUDA-graphed SparsePagedDecoder + INT8 non-experts + Clock-3 + Prefetch + CAM-Hybrid
 
 Usage:
-  WISP_MODEL=/content/data/Qwen3-30B-A3B WISP_STORES=/content/data/stores WISP_COMPILE=0 \
+  WISP_MODEL=/content/data/Qwen3-Coder-30B-A3B-Instruct WISP_STORES=/content/data/stores WISP_COMPILE=0 \
     python scripts/serve_openai.py --bits 4 --vram-gb 8 --max-ctx 131072 --port 8001
 """
 
@@ -46,7 +46,7 @@ STATE = {
     "rt": None,
     "tok": None,
     "stop": set(),
-    "model_id": "wisp-qwen3-30b-a3b",
+    "model_id": "wisp-qwen3-coder-30b-a3b",
     "max_ctx": 131072,
     "cached_ids": [],
 }
@@ -152,7 +152,37 @@ def parse_tool_calls(text: str):
             )
         except Exception:
             continue
-    clean = TOOL_BLOCK_RE.sub("", text).strip() if calls else text
+    if not calls:
+        # Tolerant fallback for occasional bare <function=...> blocks emitted without <tool_call> wrapper
+        bare = re.search(r"<function=([^\s>]+)>.*?</function>", text, re.DOTALL)
+        if bare:
+            fm = XML_FUNC_RE.search(bare.group(0))
+            args = {}
+            for pm in XML_PARAM_RE.finditer(fm.group(2)):
+                args[pm.group(1).strip()] = _parse_xml_param_val(pm.group(2))
+            calls.append(
+                {
+                    "id": f"call_{uuid.uuid4().hex[:12]}",
+                    "type": "function",
+                    "function": {"name": fm.group(1).strip(), "arguments": json.dumps(args, ensure_ascii=False)},
+                }
+            )
+            text = text[: bare.start()] + text[bare.end() :]
+    if not calls:
+        # Fallback when <tool_call> was a special token stripped by skip_special_tokens=True
+        for fm in XML_FUNC_RE.finditer(text):
+            name = fm.group(1).strip()
+            args = {}
+            for pm in XML_PARAM_RE.finditer(fm.group(2)):
+                args[pm.group(1).strip()] = _parse_xml_param_val(pm.group(2))
+            calls.append(
+                {
+                    "id": f"call_{uuid.uuid4().hex[:12]}",
+                    "type": "function",
+                    "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)},
+                }
+            )
+    clean = XML_FUNC_RE.sub("", TOOL_BLOCK_RE.sub("", text)).strip() if calls else text
     return clean, calls
 
 
@@ -180,8 +210,40 @@ def build_prompt_ids(messages, tools, max_new):
             else:
                 norm = [{"role": "system", "content": tool_block.strip()}] + norm
         text = tok.apply_chat_template(norm, **kw)
-    ids = tok(text).input_ids[-(STATE["max_ctx"] - max_new - 16) :]
-    return ids
+    # Determine how many leading tokens are the system prompt + tool schema block.
+    # These MUST always be visible to sparse attention (pinned via kv.sink_pages), otherwise at long
+    # context the Quest page selection can evict tool definitions and the model denies having tools.
+    prefix_tokens = 0
+    if text.startswith("<|im_start|>system"):
+        e = text.find("<|im_end|>")
+        if e != -1:
+            sys_end = e + len("<|im_end|>")
+            try:
+                enc = tok(text, return_offsets_mapping=True)
+                prefix_tokens = sum(1 for (_s, en) in enc["offset_mapping"] if en <= sys_end)
+                ids = enc["input_ids"]
+            except Exception:
+                ids = tok(text[:sys_end]).input_ids
+                prefix_tokens = len(ids)
+                ids = tok(text).input_ids
+        else:
+            ids = tok(text).input_ids
+    else:
+        ids = tok(text).input_ids
+    ids = ids[-(STATE["max_ctx"] - max_new - 16) :]
+    return ids, prefix_tokens
+
+
+def _apply_prefix_sink(dec, kv, prefix_tokens, is_aux):
+    """Dynamically pin the system prompt + tool definitions in sparse attention for this request."""
+    if is_aux:
+        return
+    base_sink = 2
+    need = max(base_sink, (int(prefix_tokens) + kv.P - 1) // kv.P)
+    max_sink = kv.gpu_pages - kv.top_k_pages - kv.recent_pages - 2
+    kv.sink_pages = min(need, max_sink)
+    if kv.sink_pages > base_sink:
+        print(f"[openai] PIN system+tools: {prefix_tokens:,} tok -> sink_pages={kv.sink_pages}", flush=True)
 
 
 @app.get("/v1/models")
@@ -320,8 +382,9 @@ async def chat_completions(request: Request):
     if not stream:
         with LOCK:
             tok, stop = STATE["tok"], STATE["stop"]
-            ids = build_prompt_ids(messages, tools, max_new)
+            ids, prefix_tokens = build_prompt_ids(messages, tools, max_new)
             dec, kv, reuse, is_aux = _select_session(ids, max_new)
+            _apply_prefix_sink(dec, kv, prefix_tokens, is_aux)
             try:
                 with torch.no_grad():
                     tag = "non-stream AUX" if is_aux else "non-stream"
@@ -376,8 +439,9 @@ async def chat_completions(request: Request):
         try:
             with LOCK:
                 tok, stop = STATE["tok"], STATE["stop"]
-                ids = build_prompt_ids(messages, tools, max_new)
+                ids, prefix_tokens = build_prompt_ids(messages, tools, max_new)
                 dec, kv, reuse, is_aux = _select_session(ids, max_new)
+                _apply_prefix_sink(dec, kv, prefix_tokens, is_aux)
                 t_pre = time.perf_counter()
                 tag = "stream AUX" if is_aux else "stream"
                 print(
@@ -411,16 +475,17 @@ async def chat_completions(request: Request):
                             s = tok.decode(out_ids, skip_special_tokens=True)
                             if step < max_new - 1:
                                 nxt = sample(dec.next(nxt), temp)
-                            if "<tool_call>" in s:
+                            if "<tool_call>" in s or "<function=" in s:
                                 buffering_tool = True
                                 continue
                             if not buffering_tool and not s.endswith("\ufffd"):
-                                # Hold back partial "<tool_call>" prefix if present at the tail
+                                # Hold back partial "<tool_call>" or "<function=" prefix if present at the tail
                                 safe_end = len(s)
-                                for k in range(1, min(11, len(s)) + 1):
-                                    if "<tool_call>".startswith(s[-k:]):
-                                        safe_end = len(s) - k
-                                        break
+                                for tag_tok in ("<tool_call>", "<function="):
+                                    for k in range(1, min(len(tag_tok), len(s)) + 1):
+                                        if tag_tok.startswith(s[-k:]):
+                                            safe_end = min(safe_end, len(s) - k)
+                                            break
                                 if safe_end > len(shown):
                                     delta = s[len(shown) : safe_end]
                                     shown = s[:safe_end]
@@ -519,13 +584,13 @@ async def chat_completions(request: Request):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--model-dir", default=os.environ.get("WISP_MODEL", "/content/data/Qwen3-30B-A3B"))
+    ap.add_argument("--model-dir", default=os.environ.get("WISP_MODEL", "/content/data/Qwen3-Coder-30B-A3B-Instruct"))
     ap.add_argument("--bits", type=int, default=4)
     ap.add_argument("--vram-gb", type=float, default=8.0)
     ap.add_argument("--max-ctx", type=int, default=131072)
     ap.add_argument("--rescore-every", type=int, default=8)
     ap.add_argument("--port", type=int, default=8001)
-    ap.add_argument("--model-id", default="wisp-qwen3-30b-a3b")
+    ap.add_argument("--model-id", default="wisp-qwen3-coder-30b-a3b")
     a = ap.parse_args()
 
     model, cfg, rt, tok = runner.setup(a.model_dir, a.bits, cpu_threads=12)
@@ -537,12 +602,13 @@ def main():
         getattr(cfg, "head_dim", cfg.hidden_size // cfg.num_attention_heads),
         max_tokens=a.max_ctx,
         page_size=64,
-        gpu_pages=96,
+        gpu_pages=256,
         top_k_pages=48,
         sink_pages=2,
         recent_pages=8,
         device="cuda",
         pin=True,
+        max_active_pages=252,  # allows pinning up to ~12.5K tokens of system prompt + tool schemas
     )
     GIB = 2**30
     free_exp = a.vram_gb * GIB - nonexp - kv.gpu_bytes - 1.35 * GIB
