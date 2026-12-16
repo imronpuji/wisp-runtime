@@ -100,7 +100,40 @@ class SparsePagedKV:
         self.free_slots = [list(range(self.gpu_pages - 1, 0, -1)) for _ in range(self.L)]
 
         self.pos = 0
+        self.layer_sink: list[int] | None = None
+        self.layer_top_k: list[int] | None = None
         self.reset_stats()
+
+    def set_pyramid_budgets(self, sink_pin: int | None = None, base_sink: int = 2):
+        """PyramidKV (arXiv:2406.02069) + DuoAttention (ICLR 2025) layer-wise KV budgets.
+
+        Lower/middle layers (0 .. L//2 - 1) keep full pinned system+tool sink pages and full
+        Quest top-K budget for retrieval; upper layers taper pyramidally to slash KV decode
+        bandwidth by ~2x while preserving tool-calling and needle recall.
+        """
+        cap = min(self.gpu_pages - 1, self.max_active - 1)
+        pin = self.sink_pages if sink_pin is None else int(sink_pin)
+        max_sink = max(base_sink, cap - self.top_k_pages - self.recent_pages)
+        pin = min(max(base_sink, pin), max_sink)
+        mid = self.L // 2
+        lsink, ltopk = [], []
+        for l in range(self.L):
+            if l < mid:
+                s_l = pin
+                k_l = self.top_k_pages
+            else:
+                frac = (l - mid) / max(1, self.L - 1 - mid)  # 0.0 -> 1.0
+                s_min = min(pin, max(base_sink, 4))
+                k_min = max(12, self.top_k_pages // 2)
+                s_l = int(round(pin * (1.0 - 0.85 * frac)))
+                s_l = max(s_min, min(pin, s_l))
+                k_l = int(round(self.top_k_pages * (1.0 - 0.50 * frac)))
+                k_l = max(k_min, min(self.top_k_pages, k_l))
+            lsink.append(s_l)
+            ltopk.append(k_l)
+        self.sink_pages = pin
+        self.layer_sink = lsink
+        self.layer_top_k = ltopk
 
     def _k_view(self, page_u8: torch.Tensor):
         return page_u8[: self.v_off].view(torch.int8).view(self.Hk, self.P, self.D)
@@ -204,13 +237,15 @@ class SparsePagedKV:
         """Exact Tensor-Core BMM Quest upper-bound page selection: sink + recent + top-K middle pages."""
         if n_hist_pages == 0:
             return []
-        budget = self.sink_pages + self.recent_pages + self.top_k_pages
+        s_pages = self.layer_sink[l] if self.layer_sink is not None else self.sink_pages
+        k_pages = self.layer_top_k[l] if self.layer_top_k is not None else self.top_k_pages
+        budget = s_pages + self.recent_pages + k_pages
         if n_hist_pages <= budget:
             return list(range(n_hist_pages))
-        sink_end = min(self.sink_pages, n_hist_pages)
+        sink_end = min(s_pages, n_hist_pages)
         rec_start = max(sink_end, n_hist_pages - self.recent_pages)
         mandatory = list(range(0, sink_end)) + list(range(rec_start, n_hist_pages))
-        if rec_start <= sink_end or self.top_k_pages <= 0:
+        if rec_start <= sink_end or k_pages <= 0:
             return mandatory
 
         Hq, Q, D = q.shape[1], q.shape[2], q.shape[3]
@@ -220,7 +255,7 @@ class SparsePagedKV:
         kmax = self.k_max[l, :, sink_end:rec_start, :].transpose(1, 2)
         ub = torch.bmm(qg.clamp_min(0), kmax) + torch.bmm(qg.clamp_max(0), kmin)
         page_scores = ub.amax(dim=(0, 1))
-        k_sel = min(self.top_k_pages, page_scores.numel())
+        k_sel = min(k_pages, page_scores.numel())
         top_idx = torch.topk(page_scores, k_sel, sorted=False).indices.cpu().tolist()
         return sorted(mandatory + [sink_end + i for i in top_idx])
 
@@ -784,6 +819,37 @@ class SparsePagedDecoder:
             logits = self.model.lm_head(self.model.model.norm(h[:, -1:])).view(1, -1)
         self.kv.pos = start + ids.numel()
         self._steps_since_rescore = self.rescore_every  # force fresh Quest selection on next decode token
+        return logits
+
+    @torch.no_grad()
+    def verify_tokens(self, ids: torch.Tensor, start: int = None) -> torch.Tensor:
+        """Fast multi-token speculative verification pass (T = 2..8 tokens) -> [T, vocab] logits.
+
+        Amortizes KV page gathering, attention, and MoE expert PCIe/dequant across all T tokens
+        in a single pass (SpecMoEOff arXiv:2508.21706 / SuffixDecoding).
+        """
+        from transformers.models.qwen3_moe import modeling_qwen3_moe as m
+
+        start = self.kv.pos if start is None else start
+        ids = ids.reshape(-1).to(self.dev)
+        T = ids.numel()
+        h = self.model.model.embed_tokens(ids.view(1, T))
+        pos_ids = torch.arange(start, start + T, device=self.dev)[None]
+        cos, sin = self._rotary(pos_ids)
+        old_thr = self.rt.cpu_threshold
+        self.rt.cpu_threshold = max(old_thr, T)
+        try:
+            for i, L in enumerate(self.layers):
+                h = self._prefill_attn_chunk(i, L.self_attn, h, cos, sin, start, m)
+                y = L.mlp(L.post_attention_layernorm(h))
+                h = h + (y[0] if isinstance(y, tuple) else y)
+        finally:
+            self.rt.cpu_threshold = old_thr
+        # Compute lm_head 1 row at a time so Int8Linear uses zero-materialization Triton int8_gemv (saves 594 MiB!)
+        hn = self.model.model.norm(h)[0]
+        logits = torch.cat([self.model.lm_head(hn[j : j + 1]) for j in range(T)], dim=0)
+        self.kv.pos = start + T
+        self._steps_since_rescore = self.rescore_every
         return logits
 
     # ---- CUDA-graphed fast path (reuses static kv.active_slots, zero KV host sync!) ----

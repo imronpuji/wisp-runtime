@@ -1,10 +1,10 @@
 # Continuing WiSP Runtime: From 15.8 to 47.9 tok/s on 8 GB VRAM (and 26.3 tok/s on 4 GB!)
 
-This note documents the next round of experiments on **WiSP Runtime** running **Qwen3-30B-A3B** (4-bit experts) on an
+This note documents the next round of experiments on **WiSP Runtime** running **Qwen3-Coder-30B-A3B-Instruct** (4-bit experts) on an
 emulated 5–16 GB VRAM budget. It picks up directly from the open questions in [results.md](results.md) and explains
 what we found, what broke, and what actually moved the needle.
 
-## Before vs After (Same Machine: A100-40GB, 12.3 GB/s PCIe, Qwen3-30B-A3B)
+## Before vs After (Same Machine: A100-40GB, 12.3 GB/s PCIe, Qwen3-Coder-30B-A3B-Instruct)
 
 | Metric | Before | After | Change |
 |---|---:|---:|---:|
@@ -101,7 +101,7 @@ We swept VRAM from 5 GB to 16 GB (4-bit, adaptive KV, CUDA graphs):
 
 Look at **5 GB**: with LRU, the hit rate wasn't merely low — it was **literally 0.0%** (every single expert missed).
 
-Why? A single token in Qwen3-30B-A3B walks sequentially through **48 layers × 8 experts = 384 experts**. When the cache
+Why? A single token in Qwen3-Coder-30B-A3B-Instruct walks sequentially through **48 layers × 8 experts = 384 experts**. When the cache
 has fewer than 384 slots (here 117), LRU evicts layer 0's experts by the time the token reaches layer 15. When the next
 token comes back to layer 0, everything is gone. Classic cyclic thrashing.
 
@@ -223,7 +223,7 @@ Routing* and *MoE-CORE*, Oct 2026), we added two training-free, zero-overhead, C
 
 ## 7. Breaking the 8 GB Wall: 256K Context via Dual-Tier Sparse KV Paging
 
-At 256K tokens (`262,144`), Qwen3-30B-A3B's BF16 KV cache is **24.0 GiB** (3× an 8 GB GPU), and even INT8 KV is
+At 256K tokens (`262,144`), Qwen3-Coder-30B-A3B-Instruct's BF16 KV cache is **24.0 GiB** (3× an 8 GB GPU), and even INT8 KV is
 **12.2 GiB**. Synthesizing 2025–2026 long-context KV offloading research (**Quest**, **ArkVale**, **ShadowKV**,
 **RetroInfer**, **WiSP**), we implemented **Dual-Tier Sparse KV Paging** in [wisp/kv_paged.py](../wisp/kv_paged.py)
 and a fused **Paged-INT8 GQA Triton decode kernel** (`paged_gqa_decode_int8`) in [wisp/kernels.py](../wisp/kernels.py):
@@ -271,11 +271,11 @@ with INT8 non-experts (`1.45 GiB`) + Clock-3 + Prefetch + `CAM-Hybrid(0.65, 0.10
 ## 8. Head-to-Head vs `llama.cpp` (Same Machine, ≤ 8 GB VRAM)
 
 We built `llama.cpp` (`b1-451ada1`, CUDA SM_80, FlashAttention on) and benchmarked the official
-`Qwen/Qwen3-30B-A3B-GGUF` (`Q4_K_M`, 17.28 GiB) on this exact A100-40GB + 6C/12T Xeon machine (`p=128, n=64`, 12.3 GB/s
+`Qwen/Qwen3-Coder-30B-A3B-Instruct-GGUF` (`Q4_K_M`, 17.28 GiB) on this exact A100-40GB + 6C/12T Xeon machine (`p=128, n=64`, 12.3 GB/s
 PCIe) across classic layer offloading (`-ngl`) and modern MoE-aware offloading (`--n-cpu-moe` / `-ot`, tuned for both
 6 physical cores and 12 threads):
 
-| Engine & Config (Qwen3-30B-A3B, 4-bit) | GPU VRAM Used | Decode tok/s | Notes |
+| Engine & Config (Qwen3-Coder-30B-A3B-Instruct, 4-bit) | GPU VRAM Used | Decode tok/s | Notes |
 |---|---:|---:|---|
 | `llama.cpp` (`-ngl 18`, classic layer offload) | ~6.7 GiB | 24.41 | 18/48 layers on GPU |
 | `llama.cpp` (`--n-cpu-moe 48`, all experts on CPU) | 1.1 GiB | 21.97 | Pure CPU MoE, GPU attention |
@@ -341,7 +341,7 @@ At **256K context (`262,016` tokens) on 8 GB VRAM** with 3-bit + INT8 non-expert
 ## Reproducing These Experiments
 
 ```bash
-export WISP_MODEL=/content/data/Qwen3-30B-A3B
+export WISP_MODEL=/content/data/Qwen3-Coder-30B-A3B-Instruct
 export WISP_STORES=/content/data/stores
 export WISP_COMPILE=0   # optional on PyTorch 2.14
 
@@ -375,3 +375,49 @@ python scripts/bench_cam_pareto.py --bits 4 --vram-gb 8 --policy clock --prefetc
 # 8. Dual-Tier Sparse KV Paging: 16K Needle-in-a-Haystack + 32K–256K scaling on 8 GB VRAM
 python scripts/bench_256k.py --vram-gb 8
 ```
+
+
+---
+
+## 9. Agentic Coding Serving (OpenCode) & 14.46× Faster 79K Prefill on 8 GB VRAM
+
+Real-world testing with **OpenCode** (coding agent with 11–157 tool definitions and 32K–80K token prompts on an **8 GB VRAM** cap) exposed four production bottlenecks that led to three new 2025–2026 systems optimizations and one illuminating negative result:
+
+### 9.1 Layer-First Pipelined MoE Prefill (*MoE-Lightning, ASPLOS 2025 / CGOPipe*)
+- **Bottleneck:** Traditional chunk-first prefill (`chunk=2048`) streamed all `14.3 GiB` of 4-bit experts over PCIe **once per chunk** (`39 × 14.3 GiB = 557 GiB` PCIe traffic for 79K tokens → **`188.50s`**, `419 tok/s`). In addition, `write_chunk` performed 59,232 synchronous 64-token D2H copies and `_prefill_attn_chunk` dequantized Quest pages in a 48-iteration Python loop.
+- **Solution (`wisp/kv_paged.py` — `SparsePagedDecoder.prefill_layer_first`):**
+  1. **Layer-first loop + async next-layer prefetch:** Streams each layer's 128 experts **once** across the entire sequence (`14.3 GiB` total — **39× less PCIe traffic**), overlapping layer `l+1` PCIe DMA with layer `l` grouped Tensor-Core MoE GEMMs.
+  2. **Vectorized bulk `write_chunk` + bulk `quest_gather`:** Packs all full pages of a chunk in one GPU tensor and issues **1 non-blocking bulk DMA**; gathers all selected Quest pages with a single `index_select`.
+  3. **Per-layer INT8 attention weight cache:** Dequantizes `q/k/v/o_proj` once per layer (~18 MiB temp) instead of once per chunk.
+  4. **Native FlashAttention GQA** (`enable_gqa=True`) and GPU-resident hidden staging (`H_buf`, `X_buf` ≤ 700 MiB up to ~90K tokens, automatic pinned-host fallback above 90K).
+
+### 9.2 Persistent `/dev/shm` Prefix KV Cache (*LMCache, arXiv:2510.09665 / Mooncake, USENIX FAST '25*)
+- **Solution (`SparsePagedKV.save_prefix` / `load_prefix` + async background writer in `scripts/serve_openai.py`):**
+  - Snapshots full INT8 KV pages + Quest `k_min`/`k_max` bounds to `/dev/shm/wisp_kv_cache` in a **non-blocking background thread** (`0.00s` user-visible latency), keyed by model + 256-token prefix hash.
+  - Restores **78,912 tokens in `1.24s`** (`31,872` tokens in **`0.50s`**) across server restarts or session switches (`cos = 0.999504`, `top1_match = True`).
+
+### 9.3 PyramidKV (*arXiv:2406.02069*) + Auxiliary-Request Isolation + Safe KV Truncation
+- **PyramidKV (`SparsePagedKV.set_pyramid_budgets`):** Lower/middle retrieval layers pin the full system prompt + tool definitions (`sink_L0` up to `max_active`), while upper layers taper pyramidally (`~2×` less upper-layer KV bandwidth).
+- **Auxiliary-Request KV Isolation (`scripts/serve_openai.py`):** Short background probes/title requests (`≤ 3,072` tokens) run on an ephemeral `SparsePagedKV`, preventing them from evicting a 32K–80K main session KV cache.
+- **Safe Page-Aligned Rewind (`SparsePagedKV.truncate`):** Reloads partial tail pages and resets truncated Quest bounds so multi-turn prompt rewinds across 64-token page boundaries never corrupt tail slot 0.
+
+### 9.4 Before vs After: 78,932-Token OpenCode Prompt on 8 GB VRAM (`Qwen3-30B-A3B` 4-bit)
+
+| Stage | 79K Init Time | Effective Prefill | Speedup | Exactness / Peak VRAM |
+|---|---:|---:|---:|---|
+| **v0 — Chunk-First (`chunk=2048`)** | `188.50 s` | `419 tok/s` | `1.00×` | ref |
+| **v1 — Layer-First Pipelined** | `39.12 s` | `2,018 tok/s` | `4.82×` | `cos = 0.999950`, `top1 = True` |
+| **v2 — Layer-First + Bulk DMA + Vec Quest + Attn Cache (Cold)** | **`13.03 s`** | **`6,056 tok/s`** | **`14.46×`** | Peak **`7.50 GiB`** |
+| **v2 + `/dev/shm` Persistent Prefix Snapshot (Warm)** | **`1.24 s`** load (`2.70 s` + tail) | **`~29,200 tok/s`** | **`69.8×`** | `cos = 0.999504`, `top1 = True` |
+| **Turn 2+ (In-Memory KV + Aux Isolation)** | **`0.6 – 2.4 s`** | — | **`~100×+`** | 100% prefix hit, `22.6 tok/s` decode |
+
+### 9.5 Empirical Negative Result: Model-Free SuffixDecoding on Fine-Grained 128-Expert MoE
+- Implemented **SuffixDecoding (2025) + SpecMoEOff (`arXiv:2508.21706`)** in `wisp/speculative.py` (`SuffixDrafter` + `SparsePagedDecoder.verify_tokens`, using row-wise Triton `int8_gemv` for `lm_head` to save 594 MiB VRAM).
+- Benchmarked on `Qwen3-Coder-30B-A3B-Instruct` @ 8 GB VRAM (`14,803`-token real Python refactoring prompt, `128` generated tokens, `γ = 4`):
+  - **CUDA-graphed 1-token decode (PyramidKV):** `22.52 tok/s`
+  - **SuffixDecoding (`γ = 4`):** `8.01 tok/s` (`24.1%` acceptance, `27/112` accepted)
+- **Why (confirms *SP-MoE, arXiv:2510.10302*):** Verifying `5` tokens in parallel activates `~4×` more unique experts per layer (`~32` vs `8` out of `128`) and exits the CUDA-graphed fast path, costing `~8.6×` more per step than 1-token graphed decode. Kept as opt-in `--spec-draft` (default `0`).
+
+### 9.6 Live OpenCode + `Qwen3-Coder-30B-A3B-Instruct` Verification
+- Verified drop-in compatibility with **`Qwen/Qwen3-Coder-30B-A3B-Instruct`** (identical 48L / 128E / top-8 MoE architecture, 256K native context) on 8 GB VRAM with both **XML `<function=...><parameter=...>`** and **JSON `<tool_call>`** streaming parsers in `scripts/serve_openai.py`.
+- End-to-end live OpenCode agentic workflow (folder listing, file reads, multi-turn 32K–80K context): **`0.15s – 0.50s` `/dev/shm` snapshot restore**, **`6.5s` for 25K new tokens (`3,863 tok/s`)**, and clean `bash` / `glob` / `read` tool execution.

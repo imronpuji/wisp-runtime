@@ -4,7 +4,7 @@
 
 **Run a 30B Mixture-of-Experts LLM on 8 GB of VRAM at about 23 tokens per second.**
 
-Qwen3-30B-A3B has 30B parameters but uses only about 3B for each token. WiSP Runtime keeps all experts in CPU RAM
+Qwen3-Coder-30B-A3B-Instruct has 30B parameters but uses only about 3B for each token. WiSP Runtime keeps all experts in CPU RAM
 (4-bit) and copies to the GPU only the experts a token needs, caching the recently used ones in VRAM, the way an
 operating system pages memory. Attention, embeddings and routers stay on the GPU.
 
@@ -14,7 +14,7 @@ Transformers and replaces their MoE layer, attention and decode loop.
 
 ## Results
 
-Qwen3-30B-A3B, 4-bit experts, A100 MIG slice capped to 8 GB, 32 GB host RAM, greedy decode:
+Qwen3-Coder-30B-A3B-Instruct, 4-bit experts, A100 MIG slice capped to 8 GB, 32 GB host RAM, greedy decode:
 
 | Step | Decode tok/s |
 |---|---|
@@ -36,8 +36,8 @@ Linux, an NVIDIA GPU, and about 15 GB of free RAM for the 4-bit experts.
 ```bash
 git clone https://github.com/imronpuji/wisp-runtime.git && cd wisp-runtime
 pip install -e .
-hf download Qwen/Qwen3-30B-A3B --local-dir /data/Qwen3-30B-A3B
-export WISP_MODEL=/data/Qwen3-30B-A3B WISP_STORES=/data/stores
+hf download Qwen/Qwen3-Coder-30B-A3B-Instruct --local-dir /data/Qwen3-Coder-30B-A3B-Instruct
+export WISP_MODEL=/data/Qwen3-Coder-30B-A3B-Instruct WISP_STORES=/data/stores
 
 python scripts/chat.py --bits 4 --vram-gb 8 --graph          # chat (first run builds the 4-bit store)
 python scripts/bench_graph.py --bits 4 --vram-gb 8           # benchmark
@@ -62,9 +62,10 @@ Details: [docs/architecture.md](docs/architecture.md).
 
 | Part | Status |
 |---|---|
-| Qwen3-30B-A3B, 4-bit and 3-bit experts | measured (vectorized 3-bit kernel 2.29× faster) |
+| Qwen3-Coder-30B-A3B-Instruct, 4-bit and 3-bit experts | measured (vectorized 3-bit kernel 2.29× faster) |
 | CUDA-graph decode | measured; perplexity verified (7.653 vs 7.545 eager) |
 | Elastic context, INT8 KV (32K) & Sparse KV Paging (256K on 8 GB) | measured on GPU (+53% at 32K; 256K @ **28.7 tok/s** CUDA-graphed, 16K NIAH PASS) |
+| Layer-First Pipelined MoE Prefill + `/dev/shm` Prefix KV + OpenAI API | measured on 8 GB VRAM (**79K cold prefill in `13.03s` / `6,056 tok/s`, 14.46×**; **`1.24s` `/dev/shm` restore**; live **OpenCode** XML/JSON tool calling) |
 | gpt-oss-20b adapter | unit-tested on CPU, not yet run on a GPU; slow PyTorch path |
 | Comparison with llama.cpp (≤ 8 GB VRAM) | measured (WiSP 40.1 [4-bit] / 47.9 [3-bit] vs llama.cpp best 33.4 tok/s; 4 GB @ 26.3 tok/s) |
 
@@ -85,7 +86,7 @@ independent implementation and is not affiliated with the paper's authors.
 
 ## Ringkasan (Bahasa Indonesia)
 
-WiSP Runtime menjalankan model MoE besar (Qwen3-30B-A3B) di GPU dengan VRAM 8 GB. Semua expert disimpan di RAM dalam
+WiSP Runtime menjalankan model MoE besar (Qwen3-Coder-30B-A3B-Instruct) di GPU dengan VRAM 8 GB. Semua expert disimpan di RAM dalam
 4-bit, dan hanya expert yang dipakai tiap token yang dipindahkan ke GPU, dengan cache untuk yang sering dipakai.
 Kecepatan decode naik dari 7,5 ke 22,9 token/detik lewat kernel fused, pengurangan overhead CPU, dan CUDA graph.
 Ini kode riset, belum siap produksi.

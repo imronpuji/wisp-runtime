@@ -35,6 +35,7 @@ from wisp import runner
 from wisp.int8_linear import quantize_nonexperts_int8
 from wisp.kv_paged import SparsePagedDecoder, SparsePagedKV
 from wisp.model import configure, nbytes_of
+from wisp.speculative import SuffixDrafter, speculative_step
 
 app = FastAPI(title="WiSP Runtime OpenAI API")
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
@@ -235,16 +236,18 @@ def build_prompt_ids(messages, tools, max_new):
 
 
 def _apply_prefix_sink(dec, kv, prefix_tokens, is_aux):
-    """Dynamically pin the system prompt + tool definitions in sparse attention for this request."""
+    """PyramidKV (arXiv:2406.02069) + DuoAttention (ICLR 2025) dynamic system+tools pinning."""
     if is_aux:
         return
     base_sink = 2
     need = max(base_sink, (int(prefix_tokens) + kv.P - 1) // kv.P)
-    cap = min(kv.gpu_pages - 1, kv.max_active - 1)
-    max_sink = max(base_sink, cap - kv.top_k_pages - kv.recent_pages)
-    kv.sink_pages = min(need, max_sink)
+    kv.set_pyramid_budgets(sink_pin=need, base_sink=base_sink)
     if kv.sink_pages > base_sink:
-        print(f"[openai] PIN system+tools: {prefix_tokens:,} tok -> sink_pages={kv.sink_pages}", flush=True)
+        avg_s = sum(kv.layer_sink) / len(kv.layer_sink)
+        print(
+            f"[openai] PyramidKV PIN system+tools: {prefix_tokens:,} tok -> sink_L0={kv.sink_pages} (avg={avg_s:.1f})",
+            flush=True,
+        )
 
 
 @app.get("/v1/models")
@@ -335,16 +338,49 @@ def _maybe_restore_snapshot(kv, ids, cur_reuse: int) -> int:
     return cur_reuse
 
 
+SNAP_LOCK = threading.Lock()
+
+
 def _maybe_save_snapshot(kv, ids, prev_reuse: int):
+    """Non-blocking background /dev/shm snapshot (LMCache / Mooncake style, 0.00s user latency)."""
     if len(ids) < 4096 or (len(ids) - prev_reuse) < 2048:
         return
+    n_full = min(len(ids), kv.pos) // kv.P
+    if n_full <= 0:
+        return
     base = os.path.join(KV_CACHE_DIR, _prefix_key(ids))
-    try:
-        t0 = time.perf_counter()
-        n = kv.save_prefix(base, ids)
-        print(f"[openai] SNAPSHOT SAVED: {n:,} tok -> {base} ({time.perf_counter()-t0:.2f}s)", flush=True)
-    except Exception as e:
-        print(f"[openai] WARN snapshot save failed: {e}", flush=True)
+    # Snapshot GPU k_min/k_max immediately (<1 ms), write host_pool to /dev/shm in background!
+    k_min_cpu = kv.k_min[:, :, :n_full, :].cpu()
+    k_max_cpu = kv.k_max[:, :, :n_full, :].cpu()
+    ids_copy = list(ids[: n_full * kv.P])
+
+    def _bg():
+        if not SNAP_LOCK.acquire(blocking=False):
+            return
+        try:
+            t0 = time.perf_counter()
+            os.makedirs(os.path.dirname(base), exist_ok=True)
+            tmp_bin = base + ".bin.tmp"
+            tmp_meta = base + ".meta.tmp"
+            with open(tmp_bin, "wb") as f:
+                for l in range(kv.L):
+                    f.write(memoryview(kv.host_pool[l, :n_full].numpy()))
+            torch.save(
+                {"ids": ids_copy, "n_full": n_full, "P": kv.P, "L": kv.L, "k_min": k_min_cpu, "k_max": k_max_cpu},
+                tmp_meta,
+            )
+            os.replace(tmp_bin, base + ".bin")
+            os.replace(tmp_meta, base + ".meta")
+            print(
+                f"[openai] ASYNC SNAPSHOT SAVED: {n_full * kv.P:,} tok -> {base} ({time.perf_counter()-t0:.2f}s bg)",
+                flush=True,
+            )
+        except Exception as e:
+            print(f"[openai] WARN async snapshot save failed: {e}", flush=True)
+        finally:
+            SNAP_LOCK.release()
+
+    threading.Thread(target=_bg, daemon=True).start()
 
 
 def _select_session(ids, max_new):
@@ -468,14 +504,35 @@ async def chat_completions(request: Request):
                         out_ids = []
                         shown = ""
                         buffering_tool = False
-                        for step in range(max_new):
+                        spec_k = int(STATE.get("spec_draft", 4))
+                        drafter = SuffixDrafter(max_n=5, min_n=2, max_draft=spec_k) if spec_k > 0 else None
+                        if drafter is not None:
+                            drafter.reset(ids)
+                        n_draft_tot = n_acc_tot = 0
+                        while len(out_ids) < max_new:
                             tid = nxt.item()
                             if tid in stop:
                                 break
-                            out_ids.append(tid)
+                            if drafter is not None and len(out_ids) < max_new - 1:
+                                emitted, nxt, nd, na = speculative_step(dec, drafter, nxt, temp=temp)
+                                n_draft_tot += nd
+                                n_acc_tot += na
+                                hit_stop = False
+                                for et in emitted:
+                                    if et in stop:
+                                        hit_stop = True
+                                        break
+                                    out_ids.append(et)
+                                    if len(out_ids) >= max_new:
+                                        hit_stop = True
+                                        break
+                                if hit_stop:
+                                    break
+                            else:
+                                out_ids.append(tid)
+                                if len(out_ids) < max_new:
+                                    nxt = sample(dec.next(nxt), temp)
                             s = tok.decode(out_ids, skip_special_tokens=True)
-                            if step < max_new - 1:
-                                nxt = sample(dec.next(nxt), temp)
                             if "<tool_call>" in s or "<function=" in s:
                                 buffering_tool = True
                                 continue
@@ -553,7 +610,8 @@ async def chat_completions(request: Request):
                 )
                 print(
                     f"[openai] {len(out_ids)} tok @ {len(out_ids)/dt:.1f} tok/s | "
-                    f"prefill {len(ids)-reuse} new ({reuse} reused) {t0-t_pre:.1f}s | tools={len(tcs)}",
+                    f"prefill {len(ids)-reuse} new ({reuse} reused) {t0-t_pre:.1f}s | "
+                    f"tools={len(tcs)} | spec={n_acc_tot}/{n_draft_tot}",
                     flush=True,
                 )
         except Exception as e:
@@ -590,6 +648,7 @@ def main():
     ap.add_argument("--vram-gb", type=float, default=8.0)
     ap.add_argument("--max-ctx", type=int, default=131072)
     ap.add_argument("--rescore-every", type=int, default=8)
+    ap.add_argument("--spec-draft", type=int, default=0, help="Experimental SuffixDecoding max draft tokens (0 disables; default 0 for 128-expert MoE)")
     ap.add_argument("--port", type=int, default=8001)
     ap.add_argument("--model-id", default="wisp-qwen3-coder-30b-a3b")
     a = ap.parse_args()
@@ -639,6 +698,7 @@ def main():
     STATE["model_id"] = a.model_id
     STATE["model_dir"] = a.model_dir
     STATE["max_ctx"] = a.max_ctx
+    STATE["spec_draft"] = a.spec_draft
     print(f"[openai] OpenAI API ready on http://127.0.0.1:{a.port}/v1", flush=True)
     uvicorn.run(app, host="127.0.0.1", port=a.port, log_level="warning")
 
