@@ -669,7 +669,7 @@ def main():
         recent_pages=8,
         device="cuda",
         pin=True,
-        max_active_pages=252,  # allows pinning up to ~12.5K tokens of system prompt + tool schemas
+        max_active_pages=96,
     )
     GIB = 2**30
     free_exp = a.vram_gb * GIB - nonexp - kv.gpu_bytes - 1.35 * GIB
