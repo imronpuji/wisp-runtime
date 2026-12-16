@@ -520,3 +520,98 @@ def gqa_decode_attn(q, kc, vc, pos_t, scale, ks=None, vs=None, block_t=64):
         num_warps=4,
     )
     return out
+
+
+# ---------------------------------------------------------------------------------------------
+# Paged INT8 GQA decode attention (for Sparse KV Paging: 64K-256K context on 8 GB VRAM).
+# Attends over `n_pages` selected GPU cache slots (each of size `PAGE_SIZE`, last page valid up to `tail_len`).
+# ---------------------------------------------------------------------------------------------
+@triton.jit
+def _paged_gqa_decode_int8_kernel(
+    q_ptr,
+    k_pool_ptr,
+    v_pool_ptr,
+    ks_pool_ptr,
+    vs_pool_ptr,
+    slots_ptr,
+    n_pages,
+    tail_len,
+    out_ptr,
+    scale,
+    HK: tl.constexpr,
+    G: tl.constexpr,
+    PAGE_SIZE: tl.constexpr,
+    D: tl.constexpr,
+    BLOCK_T: tl.constexpr,
+):
+    hk = tl.program_id(0)
+    g = tl.program_id(1)
+    hq = hk * G + g
+    d = tl.arange(0, D)
+    q = tl.load(q_ptr + hq * D + d).to(tl.float32) * scale
+
+    m_i = -1.0e9
+    l_i = 0.0
+    acc = tl.zeros([D], dtype=tl.float32)
+
+    SLOT_KV_STRIDE: tl.constexpr = HK * PAGE_SIZE * D
+    HEAD_KV_STRIDE: tl.constexpr = PAGE_SIZE * D
+    SLOT_SC_STRIDE: tl.constexpr = HK * PAGE_SIZE
+    HEAD_SC_STRIDE: tl.constexpr = PAGE_SIZE
+    SUB_BLOCKS: tl.constexpr = PAGE_SIZE // BLOCK_T
+
+    for pi in range(n_pages):
+        slot = tl.load(slots_ptr + pi).to(tl.int64)
+        valid_len = tl.where(pi == n_pages - 1, tail_len, PAGE_SIZE)
+        k_base = slot * SLOT_KV_STRIDE + hk.to(tl.int64) * HEAD_KV_STRIDE
+        s_base = slot * SLOT_SC_STRIDE + hk.to(tl.int64) * HEAD_SC_STRIDE
+        for sb in range(SUB_BLOCKS):
+            t0 = sb * BLOCK_T
+            offs_t = t0 + tl.arange(0, BLOCK_T)
+            tmask = offs_t < valid_len
+            kv_off = k_base + offs_t[:, None].to(tl.int64) * D + d[None, :]
+            k = tl.load(k_pool_ptr + kv_off, mask=tmask[:, None], other=0).to(tl.float32)
+            ks = tl.load(ks_pool_ptr + s_base + offs_t, mask=tmask, other=0.0).to(tl.float32)
+            qk = tl.sum(k * q[None, :], axis=1) * ks
+            qk = tl.where(tmask, qk, -1.0e9)
+            m_new = tl.maximum(m_i, tl.max(qk, axis=0))
+            alpha = tl.exp(m_i - m_new)
+            p = tl.where(tmask, tl.exp(qk - m_new), 0.0)
+            l_i = l_i * alpha + tl.sum(p, axis=0)
+            v = tl.load(v_pool_ptr + kv_off, mask=tmask[:, None], other=0).to(tl.float32)
+            vs = tl.load(vs_pool_ptr + s_base + offs_t, mask=tmask, other=0.0).to(tl.float32)
+            acc = acc * alpha + tl.sum((p * vs)[:, None] * v, axis=0)
+            m_i = m_new
+
+    out = acc / tl.maximum(l_i, 1.0e-9)
+    tl.store(out_ptr + hq * D + d, out)
+
+
+def paged_gqa_decode_int8(q, k_pool, v_pool, ks_pool, vs_pool, slots, tail_len, scale, block_t=64):
+    """q: [1, Hq, 1, D] contiguous; k_pool/v_pool: [gpu_pages, Hk, P, D] int8;
+    ks_pool/vs_pool: [gpu_pages, Hk, P] fp16; slots: int32/int64 [n_pages] on device (last slot is active tail).
+    Returns [1, Hq, 1, D] in q.dtype."""
+    Hq, D = q.shape[1], q.shape[3]
+    Hk, P = k_pool.shape[1], k_pool.shape[2]
+    G = Hq // Hk
+    n_pages = int(slots.numel())
+    out = torch.empty((1, Hq, 1, D), dtype=q.dtype, device=q.device)
+    _paged_gqa_decode_int8_kernel[(Hk, G)](
+        q.contiguous(),
+        k_pool,
+        v_pool,
+        ks_pool,
+        vs_pool,
+        slots.contiguous(),
+        n_pages,
+        int(tail_len),
+        out,
+        float(scale),
+        HK=Hk,
+        G=G,
+        PAGE_SIZE=P,
+        D=D,
+        BLOCK_T=min(block_t, P),
+        num_warps=4,
+    )
+    return out

@@ -64,7 +64,7 @@ Details: [docs/architecture.md](docs/architecture.md).
 |---|---|
 | Qwen3-30B-A3B, 4-bit and 3-bit experts | measured (vectorized 3-bit kernel 2.29× faster) |
 | CUDA-graph decode | measured; perplexity verified (7.653 vs 7.545 eager) |
-| Elastic context & INT8 KV (up to 32K on 8 GB) | measured on GPU (+53% at 32K with INT8 KV) |
+| Elastic context, INT8 KV (32K) & Sparse KV Paging (256K on 8 GB) | measured on GPU (+53% at 32K; 256K @ 6.89 tok/s, 16K NIAH PASS) |
 | gpt-oss-20b adapter | unit-tested on CPU, not yet run on a GPU; slow PyTorch path |
 | Comparison with llama.cpp and vLLM offloading | not measured |
 

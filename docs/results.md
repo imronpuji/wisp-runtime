@@ -173,3 +173,15 @@ Measured with `scripts/bench_cam_pareto.py` (4-bit, CUDA graphs, speed on 6 prom
 - **8 GB VRAM (Clock-3 + speculative prefetch):** baseline **31.82 tok/s** (PPL `7.546`, `94.0%` hit, `22.8` misses/tok)
   → `CAM-Hybrid(0.65, 0.10)` reaches **35.42 tok/s** (**2.24×** over baseline CUDA-graph `15.83 tok/s`) with **99.1%**
   demand hit rate (`3.5` misses/tok, `214.8 MB/tok` H2D) and PPL **7.463** (no degradation).
+
+### Dual-Tier Sparse KV Paging (32K–256K Context on 8 GB VRAM)
+
+Measured with `scripts/bench_256k.py` (`SparsePagedKV` + `paged_gqa_decode_int8`, 262,144-token pinned INT8 host KV
+store `12.19 GiB` + GPU Quest `k_min`/`k_max` index + GPU LRU KV page cache `0.57–0.66 GiB`, leaving `1,293–1,332`
+MoE expert slots under an 8 GB VRAM cap):
+
+- **Real Needle-in-a-Haystack (16,071 tokens, passkey `739412` at 50% depth, evicted to CPU RAM):** **PASS** (exact
+  recall `'739412'` with `P=64, top_k=48`, peak VRAM `6.96 GiB`).
+- **32K → 256K decode scaling (flat `6.56–6.60 GiB` peak VRAM, `98.8–99.6%` expert hit rate):**
+  - `P=128, top_k=24`: `32K: 7.48` → `64K: 7.18` → `128K: 6.86` → **`256K: 6.89 tok/s`** (`68.0%` KV page hit).
+  - `P=64, top_k=48`: `32K: 5.21` → `64K: 4.76` → `128K: 4.84` → **`256K: 4.98 tok/s`** (`57.5%` KV page hit).
