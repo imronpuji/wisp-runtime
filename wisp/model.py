@@ -45,7 +45,10 @@ def load_skeleton(model_dir, rt, device="cuda"):
     missing = model.load_state_dict(sd, strict=False, assign=True)
     bad = [k for k in missing.missing_keys if "rotary" not in k]
     assert not bad, f"missing keys: {bad[:5]}"
-    rot = type(model.model.rotary_emb)(config=cfg, device=device)
+    try:
+        rot = type(model.model.rotary_emb)(config=cfg, device=device)
+    except TypeError:
+        rot = type(model.model.rotary_emb)(config=cfg).to(device)
     model.model.rotary_emb = rot
     model.eval()
     print(

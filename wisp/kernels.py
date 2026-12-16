@@ -204,19 +204,11 @@ def moe_decode_q4_fast(pool, meta, x, k, n, H, I, group=128, block_gu=32, block_
 
 
 # ---------------------------------------------------------------------------------------------
-# 3-bit variant. Codes are a little-endian bit stream over the 3n elements of an expert (see quant._pack):
-# element e lives at bit p = 3e, so it is always inside two adjacent bytes:
-#   q = ((b[p>>3] | b[(p>>3)+1] << 8) >> (p & 7)) & 7
+# 3-bit variant (vectorized octet unpacking).
+# Codes are a little-endian bit stream over the 3n elements of an expert (see quant._pack):
+# 8 consecutive 3-bit codes live in 3 consecutive bytes (24 bits). Since GROUP=128 is a multiple
+# of 8, every group is 16 octets = 48 bytes, and every row starts on an exact byte boundary.
 # ---------------------------------------------------------------------------------------------
-@triton.jit
-def _q3(base, e, mask):
-    p = e * 3
-    b0 = p >> 3
-    lo = tl.load(base + b0, mask=mask, other=0).to(tl.int32)
-    hi = tl.load(base + b0 + 1, mask=mask, other=0).to(tl.int32)
-    return (((hi << 8) | lo) >> (p & 7).to(tl.int32)) & 7
-
-
 @triton.jit
 def _gate_up_kernel3(
     pool_ptr,
@@ -226,7 +218,7 @@ def _gate_up_kernel3(
     NBYTES: tl.constexpr,
     NCODE: tl.constexpr,
     NG: tl.constexpr,
-    N: tl.constexpr,
+    NMAT_B: tl.constexpr,
     NGM: tl.constexpr,
     H: tl.constexpr,
     I: tl.constexpr,
@@ -239,26 +231,67 @@ def _gate_up_kernel3(
     base = pool_ptr + slot * NBYTES
     sc_ptr = (base + NCODE).to(tl.pointer_type(tl.float16))
     mn_ptr = (base + NCODE + 2 * NG).to(tl.pointer_type(tl.float16))
+    OCT: tl.constexpr = GROUP // 8
     GPR: tl.constexpr = H // GROUP
+    ROW_B: tl.constexpr = (H * 3) // 8
+    GRP_B: tl.constexpr = (GROUP * 3) // 8
     rows = pid_r * BLOCK_R + tl.arange(0, BLOCK_R)
     rmask = rows < I
     rows64 = rows.to(tl.int64)
-    cols = tl.arange(0, GROUP).to(tl.int64)
+    oct = tl.arange(0, OCT).to(tl.int64)
     acc_g = tl.zeros([BLOCK_R], dtype=tl.float32)
     acc_u = tl.zeros([BLOCK_R], dtype=tl.float32)
     for c in range(GPR):
-        xv = tl.load(x_ptr + c * GROUP + cols).to(tl.float32)
-        xs = tl.sum(xv, axis=0)
-        e = rows64[:, None] * H + c * GROUP + cols[None, :]
+        xb = x_ptr + c * GROUP + oct * 8
+        x0 = tl.load(xb + 0).to(tl.float32)
+        x1 = tl.load(xb + 1).to(tl.float32)
+        x2 = tl.load(xb + 2).to(tl.float32)
+        x3 = tl.load(xb + 3).to(tl.float32)
+        x4 = tl.load(xb + 4).to(tl.float32)
+        x5 = tl.load(xb + 5).to(tl.float32)
+        x6 = tl.load(xb + 6).to(tl.float32)
+        x7 = tl.load(xb + 7).to(tl.float32)
+        xs = tl.sum(x0 + x1 + x2 + x3 + x4 + x5 + x6 + x7, axis=0)
+        boff = rows64[:, None] * ROW_B + c * GRP_B + oct[None, :] * 3
         g = rows64 * GPR + c
-        q = _q3(base, e, rmask[:, None]).to(tl.float32)
+        # gate (matrix 0)
+        b0 = tl.load(base + boff, mask=rmask[:, None], other=0).to(tl.int32)
+        b1 = tl.load(base + boff + 1, mask=rmask[:, None], other=0).to(tl.int32)
+        b2 = tl.load(base + boff + 2, mask=rmask[:, None], other=0).to(tl.int32)
+        v = b0 | (b1 << 8) | (b2 << 16)
+        dot = tl.sum(
+            (v & 7).to(tl.float32) * x0[None, :]
+            + ((v >> 3) & 7).to(tl.float32) * x1[None, :]
+            + ((v >> 6) & 7).to(tl.float32) * x2[None, :]
+            + ((v >> 9) & 7).to(tl.float32) * x3[None, :]
+            + ((v >> 12) & 7).to(tl.float32) * x4[None, :]
+            + ((v >> 15) & 7).to(tl.float32) * x5[None, :]
+            + ((v >> 18) & 7).to(tl.float32) * x6[None, :]
+            + ((v >> 21) & 7).to(tl.float32) * x7[None, :],
+            axis=1,
+        )
         s = tl.load(sc_ptr + g, mask=rmask, other=0.0).to(tl.float32)
         m = tl.load(mn_ptr + g, mask=rmask, other=0.0).to(tl.float32)
-        acc_g += s * tl.sum(q * xv[None, :], axis=1) + m * xs
-        q = _q3(base, e + N, rmask[:, None]).to(tl.float32)
+        acc_g += s * dot + m * xs
+        # up (matrix 1)
+        b0 = tl.load(base + NMAT_B + boff, mask=rmask[:, None], other=0).to(tl.int32)
+        b1 = tl.load(base + NMAT_B + boff + 1, mask=rmask[:, None], other=0).to(tl.int32)
+        b2 = tl.load(base + NMAT_B + boff + 2, mask=rmask[:, None], other=0).to(tl.int32)
+        v = b0 | (b1 << 8) | (b2 << 16)
+        dot = tl.sum(
+            (v & 7).to(tl.float32) * x0[None, :]
+            + ((v >> 3) & 7).to(tl.float32) * x1[None, :]
+            + ((v >> 6) & 7).to(tl.float32) * x2[None, :]
+            + ((v >> 9) & 7).to(tl.float32) * x3[None, :]
+            + ((v >> 12) & 7).to(tl.float32) * x4[None, :]
+            + ((v >> 15) & 7).to(tl.float32) * x5[None, :]
+            + ((v >> 18) & 7).to(tl.float32) * x6[None, :]
+            + ((v >> 21) & 7).to(tl.float32) * x7[None, :],
+            axis=1,
+        )
         s = tl.load(sc_ptr + NGM + g, mask=rmask, other=0.0).to(tl.float32)
         m = tl.load(mn_ptr + NGM + g, mask=rmask, other=0.0).to(tl.float32)
-        acc_u += s * tl.sum(q * xv[None, :], axis=1) + m * xs
+        acc_u += s * dot + m * xs
     a = acc_g * tl.sigmoid(acc_g) * acc_u
     tl.store(out_ptr + j * I + rows, a, mask=rmask)
 
@@ -272,7 +305,7 @@ def _down_sum_kernel3(
     NBYTES: tl.constexpr,
     NCODE: tl.constexpr,
     NG: tl.constexpr,
-    N: tl.constexpr,
+    NMAT_B: tl.constexpr,
     NGM: tl.constexpr,
     H: tl.constexpr,
     I: tl.constexpr,
@@ -281,11 +314,14 @@ def _down_sum_kernel3(
     BLOCK_R: tl.constexpr,
 ):
     pid_r = tl.program_id(0)
+    OCT: tl.constexpr = GROUP // 8
     GPR: tl.constexpr = I // GROUP
+    ROW_B: tl.constexpr = (I * 3) // 8
+    GRP_B: tl.constexpr = (GROUP * 3) // 8
     rows = pid_r * BLOCK_R + tl.arange(0, BLOCK_R)
     rmask = rows < H
     rows64 = rows.to(tl.int64)
-    cols = tl.arange(0, GROUP).to(tl.int64)
+    oct = tl.arange(0, OCT).to(tl.int64)
     total = tl.zeros([BLOCK_R], dtype=tl.float32)
     for j in range(K):
         slot = tl.load(meta_ptr + j).to(tl.int64)
@@ -295,23 +331,47 @@ def _down_sum_kernel3(
         mn_ptr = (base + NCODE + 2 * NG).to(tl.pointer_type(tl.float16))
         acc = tl.zeros([BLOCK_R], dtype=tl.float32)
         for c in range(GPR):
-            av = tl.load(a_ptr + j * I + c * GROUP + cols)
-            asum = tl.sum(av, axis=0)
-            e = 2 * N + rows64[:, None] * I + c * GROUP + cols[None, :]
-            q = _q3(base, e, rmask[:, None]).to(tl.float32)
+            ab = a_ptr + j * I + c * GROUP + oct * 8
+            a0 = tl.load(ab + 0)
+            a1 = tl.load(ab + 1)
+            a2 = tl.load(ab + 2)
+            a3 = tl.load(ab + 3)
+            a4 = tl.load(ab + 4)
+            a5 = tl.load(ab + 5)
+            a6 = tl.load(ab + 6)
+            a7 = tl.load(ab + 7)
+            asum = tl.sum(a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7, axis=0)
+            boff = 2 * NMAT_B + rows64[:, None] * ROW_B + c * GRP_B + oct[None, :] * 3
+            b0 = tl.load(base + boff, mask=rmask[:, None], other=0).to(tl.int32)
+            b1 = tl.load(base + boff + 1, mask=rmask[:, None], other=0).to(tl.int32)
+            b2 = tl.load(base + boff + 2, mask=rmask[:, None], other=0).to(tl.int32)
+            v = b0 | (b1 << 8) | (b2 << 16)
+            dot = tl.sum(
+                (v & 7).to(tl.float32) * a0[None, :]
+                + ((v >> 3) & 7).to(tl.float32) * a1[None, :]
+                + ((v >> 6) & 7).to(tl.float32) * a2[None, :]
+                + ((v >> 9) & 7).to(tl.float32) * a3[None, :]
+                + ((v >> 12) & 7).to(tl.float32) * a4[None, :]
+                + ((v >> 15) & 7).to(tl.float32) * a5[None, :]
+                + ((v >> 18) & 7).to(tl.float32) * a6[None, :]
+                + ((v >> 21) & 7).to(tl.float32) * a7[None, :],
+                axis=1,
+            )
             g = 2 * NGM + rows64 * GPR + c
             s = tl.load(sc_ptr + g, mask=rmask, other=0.0).to(tl.float32)
             m = tl.load(mn_ptr + g, mask=rmask, other=0.0).to(tl.float32)
-            acc += s * tl.sum(q * av[None, :], axis=1) + m * asum
+            acc += s * dot + m * asum
         total += wj * acc
     tl.store(out_ptr + rows, total, mask=rmask)
 
 
-def moe_decode_q3_fast(pool, meta, x, k, n, H, I, group=128, block_gu=8, block_down=8, num_warps=4):
+def moe_decode_q3_fast(pool, meta, x, k, n, H, I, group=128, block_gu=8, block_down=16, num_warps=4):
     """3-bit twin of moe_decode_q4_fast (same meta layout: float32 [slots..., weights...])."""
-    assert H % group == 0 and I % group == 0 and n == H * I
+    assert H % group == 0 and I % group == 0 and group % 8 == 0 and n == H * I
     nbytes = pool.shape[1]
-    kw = dict(NBYTES=nbytes, NCODE=(9 * n) // 8, NG=3 * n // group, N=n, NGM=n // group, H=H, I=I, GROUP=group)
+    kw = dict(
+        NBYTES=nbytes, NCODE=(9 * n) // 8, NG=3 * n // group, NMAT_B=(3 * n) // 8, NGM=n // group, H=H, I=I, GROUP=group
+    )
     x = x.contiguous()
     a = torch.empty((k, I), dtype=torch.float32, device=x.device)
     _gate_up_kernel3[(triton.cdiv(I, block_gu), k)](pool, meta, x, a, num_warps=num_warps, BLOCK_R=block_gu, **kw)
@@ -369,3 +429,94 @@ def rope_decode(q, k, cos, sin):
         num_warps=1,
     )
     return qo, ko
+
+
+# ---------------------------------------------------------------------------------------------
+# Early-exit GQA decode attention (bf16 or symmetric per-token/head INT8 KV).
+# Reads `pos` from a device scalar so CUDA graphs skip all KV slots > pos!
+# ---------------------------------------------------------------------------------------------
+@triton.jit
+def _gqa_decode_attn_kernel(
+    q_ptr,
+    k_ptr,
+    v_ptr,
+    ks_ptr,
+    vs_ptr,
+    pos_ptr,
+    out_ptr,
+    scale,
+    TMAX: tl.constexpr,
+    G: tl.constexpr,
+    D: tl.constexpr,
+    BLOCK_T: tl.constexpr,
+    INT8: tl.constexpr,
+):
+    hk = tl.program_id(0)
+    g = tl.program_id(1)
+    hq = hk * G + g
+    d = tl.arange(0, D)
+    q = tl.load(q_ptr + hq * D + d).to(tl.float32) * scale
+    pos = tl.load(pos_ptr).to(tl.int32)
+    kv_base = hk.to(tl.int64) * TMAX * D
+    sc_base = hk.to(tl.int64) * TMAX
+
+    m_i = -1.0e9
+    l_i = 0.0
+    acc = tl.zeros([D], dtype=tl.float32)
+
+    n_blocks = (pos + BLOCK_T) // BLOCK_T
+    for b in range(n_blocks):
+        t0 = b * BLOCK_T
+        offs_t = t0 + tl.arange(0, BLOCK_T)
+        tmask = offs_t <= pos
+        kv_off = kv_base + offs_t[:, None].to(tl.int64) * D + d[None, :]
+        k = tl.load(k_ptr + kv_off, mask=tmask[:, None], other=0).to(tl.float32)
+        if INT8:
+            ks = tl.load(ks_ptr + sc_base + offs_t, mask=tmask, other=0.0).to(tl.float32)
+            qk = tl.sum(k * q[None, :], axis=1) * ks
+        else:
+            qk = tl.sum(k * q[None, :], axis=1)
+        qk = tl.where(tmask, qk, -1.0e9)
+        m_new = tl.maximum(m_i, tl.max(qk, axis=0))
+        alpha = tl.exp(m_i - m_new)
+        p = tl.where(tmask, tl.exp(qk - m_new), 0.0)
+        l_i = l_i * alpha + tl.sum(p, axis=0)
+        v = tl.load(v_ptr + kv_off, mask=tmask[:, None], other=0).to(tl.float32)
+        if INT8:
+            vs = tl.load(vs_ptr + sc_base + offs_t, mask=tmask, other=0.0).to(tl.float32)
+            pv = p * vs
+        else:
+            pv = p
+        acc = acc * alpha + tl.sum(pv[:, None] * v, axis=0)
+        m_i = m_new
+
+    out = acc / tl.maximum(l_i, 1.0e-9)
+    tl.store(out_ptr + hq * D + d, out)
+
+
+def gqa_decode_attn(q, kc, vc, pos_t, scale, ks=None, vs=None, block_t=64):
+    """q: [1, Hq, 1, D] contiguous; kc/vc: [1, Hk, Tmax, D] (bf16 or int8);
+    ks/vs: [1, Hk, Tmax] scales if int8; pos_t: int64 scalar tensor on device.
+    Returns [1, Hq, 1, D] in q.dtype."""
+    Hq, D = q.shape[1], q.shape[3]
+    Hk, Tmax = kc.shape[1], kc.shape[2]
+    G = Hq // Hk
+    is_int8 = kc.dtype == torch.int8
+    out = torch.empty((1, Hq, 1, D), dtype=q.dtype, device=q.device)
+    _gqa_decode_attn_kernel[(Hk, G)](
+        q.contiguous(),
+        kc,
+        vc,
+        ks if is_int8 else kc,
+        vs if is_int8 else vc,
+        pos_t,
+        out,
+        float(scale),
+        TMAX=Tmax,
+        G=G,
+        D=D,
+        BLOCK_T=block_t,
+        INT8=is_int8,
+        num_warps=4,
+    )
+    return out

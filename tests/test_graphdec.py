@@ -142,3 +142,35 @@ def test_cachecore_resized_keeps_hottest():
     assert len(loads2) == 3 and len(nc2.free) == 5
     slots, new = nc2.ensure([1, 9])
     assert len(new) == 1 and new[0][0] == 9
+
+
+def test_int8_kv_decoder_matches_hf():
+    """INT8 KV GraphDecoder (prefill + resize + decode) closely matches fp32 HF reference."""
+    model = _tiny()
+    ids = torch.randint(0, 100, (1, 40))
+    with torch.no_grad():
+        ref = model(input_ids=ids, use_cache=True)
+        dec = RefDecoder(model, None, tmax=64, use_graph=False, kv_bits=8)
+        lg = dec.prefill(ids[0, :25], 0, chunk=7)
+        lg = dec.prefill(ids[0, 25:], 25, chunk=6)
+        assert torch.allclose(lg, ref.logits[:, -1], atol=2e-2, rtol=2e-2), (lg - ref.logits[:, -1]).abs().max()
+        dec.resize(200)
+        pk, t = ref.past_key_values, ref.logits[:, -1].argmax(-1)
+        for _ in range(4):
+            r = model(input_ids=t[:, None], past_key_values=pk, use_cache=True)
+            pk = r.past_key_values
+            got = dec.next(t)
+            assert torch.allclose(got, r.logits[:, -1], atol=2e-2, rtol=2e-2), (got - r.logits[:, -1]).abs().max()
+            t = r.logits[:, -1].argmax(-1)
+
+
+def test_cachecore_clock_policy():
+    from wisp.cache_core import CacheCore
+
+    c = CacheCore(4, "clock")
+    c.ensure([10, 11])
+    c.ensure([12, 13])
+    c.ensure([10, 11])  # bump ref counts of 10, 11
+    slots, loads = c.ensure([14, 15])  # should evict 12, 13 (ref=0) before 10, 11
+    assert len(loads) == 2
+    assert c.lookup(10) is not None and c.lookup(11) is not None

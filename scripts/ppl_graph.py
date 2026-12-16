@@ -23,13 +23,14 @@ ap.add_argument("--vram-gb", type=float, default=8)
 ap.add_argument("--prefix", type=int, default=48)
 ap.add_argument("--total", type=int, default=128)
 ap.add_argument("--n-prompts", type=int, default=12)
+ap.add_argument("--kv-bits", type=int, default=16)
 ap.add_argument("--model-dir", default=os.environ.get("WISP_MODEL"))
 a = ap.parse_args()
 model, cfg, rt, tok = runner.setup(a.model_dir, a.bits, cpu_threads=12)
 slots = plan_slots(a.vram_gb, nbytes_of(model), rt.store, cfg, 1024)["slots"]
 configure(rt, slots, "lru", "transfer", vram_cap_gb=a.vram_gb)
 prompts = runner.load_prompts("data/prompts.jsonl", tok, a.n_prompts, a.total)
-dec = GraphDecoder(model, rt, tmax=a.total + 8)
+dec = GraphDecoder(model, rt, tmax=a.total + 8, kv_bits=a.kv_bits)
 ne = ng = n = 0
 nllE = nllG = 0.0
 cos = []

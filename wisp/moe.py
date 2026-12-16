@@ -64,7 +64,7 @@ class PagedMoEBlock(nn.Module):
         B, T, H = hidden_states.shape
         x = hidden_states.reshape(-1, H)
         N, E = x.shape[0], self.E
-        logits = self.gate(x)
+        logits = F.linear(x, self.gate.weight)
         rw = F.softmax(logits, dim=1, dtype=torch.float32)
         rw, sel = torch.topk(rw, self.top_k, dim=-1)
         if self.norm_topk:
@@ -74,7 +74,7 @@ class PagedMoEBlock(nn.Module):
         decode = N <= rt.cpu_threshold
         use_cpu = decode and rt.miss_policy == "hybrid"
         do_pf = rt.prefetch and decode and self.next_gate is not None
-        pred = torch.topk(self.next_gate(x), self.top_k, dim=-1).indices if do_pf else None
+        pred = torch.topk(F.linear(x, self.next_gate.weight), self.top_k, dim=-1).indices if do_pf else None
 
         if rt.fused == 2 and N == 1 and not use_cpu and cache.store.bits in (3, 4) and not cache.decode_on_load:
             return self._forward_fast(x, rw, sel, pred, logits, B, T, H)
@@ -169,7 +169,7 @@ class PagedMoEBlock(nn.Module):
             pk = [nb + e for e in torch.unique(nxt).tolist()]
             st["prefetched"] += cache.prefetch(pk, used_slots)
 
-        return out.view(B, T, H), logits
+        return out.view(B, T, H)
 
     def _forward_fast(self, x, rw, sel, pred, logits, B, T, H):
         """1-token decode, 4-bit: one GPU->CPU sync, one packed host->GPU routing copy, two kernel launches."""
@@ -201,7 +201,7 @@ class PagedMoEBlock(nn.Module):
         if pred is not None:
             nb = (self.layer_idx + 1) * self.E
             st["prefetched"] += cache.prefetch([nb + int(e) for e in set(row[2 * k :])], list(slots))
-        return y.view(B, T, H), logits
+        return y.view(B, T, H)
 
 
 def attach(model, rt):

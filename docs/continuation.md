@@ -1,0 +1,207 @@
+# Continuing WiSP Runtime: From 15.8 to 31.8 tok/s on 8 GB VRAM
+
+This note documents the next round of experiments on **WiSP Runtime** running **Qwen3-30B-A3B** (4-bit experts) on an
+emulated 5–16 GB VRAM budget. It picks up directly from the open questions in [results.md](results.md) and explains
+what we found, what broke, and what actually moved the needle.
+
+## Before vs After (Same Machine: A100-40GB, 12.3 GB/s PCIe, Qwen3-30B-A3B)
+
+| Metric | Before | After | Change |
+|---|---:|---:|---:|
+| **8 GB decode speed** (4-bit, eager) | 12.15 tok/s | **31.82 tok/s** (graph + Clock-3 + prefetch) | **2.62× faster** |
+| **8 GB decode speed** (4-bit, CUDA graph) | 15.83 tok/s | **31.82 tok/s** | **2.01× faster** |
+| **8 GB demand expert hit rate** | 74.9% (adaptive LRU) | **94.0%** (Clock-3 + prefetch) | **4.2× fewer stalls** |
+| **6 GB decode speed** (4-bit) | 14.99 tok/s (46.8% hit) | **18.67 tok/s** (88.3% hit) | **+24.5%** |
+| **5 GB decode speed** (4-bit, 117 slots) | 9.58 tok/s (**0.0%** hit, LRU) | **11.22 tok/s** (15.4% hit, WSA) | **+17.1%** |
+| **32K context on 8 GB** (`pos=16384`) | 7.37 tok/s (204 slots, **0.0%** hit, bf16 KV) | **11.30 tok/s** (900 slots, **60.0%** hit, INT8 KV) | **+53.3%** (-60% PCIe) |
+| **16K context on 8 GB** (`pos=8192`) | 14.80 tok/s (911 slots, 59.6% hit) | **16.42 tok/s** (1,259 slots, 72.3% hit) | **+10.9%** |
+| **3-bit MoE Triton kernel** (1 layer) | 0.176 ms (8.4 ms/tok) | **0.077 ms** (3.7 ms/tok) | **2.29× faster** |
+| **CUDA-graph perplexity** (869 tokens) | unmeasured | **7.653** (bf16 KV) / **7.844** (INT8 KV) vs 7.545 eager | verified |
+| **Elastic context resize on GPU** (`4K↔16K`) | untested on GPU | **0.36–0.42 s** (peak 6.72 GiB under 8 GB cap) | verified |
+| **Unit tests (`transformers 5.x`)** | 16 failed / 23 passed | **41 passed / 0 failed** | fixed + expanded |
+
+## Testbed
+
+All experiments ran on an **NVIDIA A100-SXM4-40GB** with 83 GiB host RAM, capped via
+`torch.cuda.set_per_process_memory_fraction` to emulate smaller GPUs (5–16 GB). One important detail: this machine's
+PCIe H2D bandwidth measured **11.4–12.3 GB/s** (roughly half the ~24–27 GB/s of Machines A and B in
+[results.md](results.md)). That makes transfer latency much more painful — which turns out to be a great stress test
+for caching, prefetching, and memory savings.
+
+---
+
+## 1. Solving the CUDA-Graph Mystery (and Checking Perplexity)
+
+In the earlier results, CUDA-graph decode was fast, but two questions were still open:
+1. Does it preserve perplexity on real text?
+2. Why did a single teacher-forced step drop to `0.92` cosine similarity? The hypothesis was a near-tie in expert
+   routing flipped by bf16 rounding, but it hadn't been verified.
+
+We ran `ppl_graph.py` across 12 prompts (869 scored tokens, 4-bit, 8 GB):
+
+- **Eager decode (bf16 KV):** mean NLL `2.0208` (**PPL 7.545**)
+- **CUDA graph (bf16 KV):** mean NLL `2.0351` (**PPL 7.653**, median cosine `0.99940`)
+- **CUDA graph (INT8 KV):** mean NLL `2.0598` (**PPL 7.844**, median cosine `0.99865`)
+
+So quality holds cleanly. Next, we instrumented both paths in
+[scripts/diagnose_graph_outlier.py](../scripts/diagnose_graph_outlier.py) to record the exact 8 experts chosen at every
+layer across 288 decode steps:
+
+- Top-1 token agreement was **96.9%**, and the graph's top-1 token was inside eager's top-5 **100.0%** of the time.
+- **26 out of 26 (100%)** of steps with cosine `< 0.995` had at least one expert-routing flip.
+- On the worst step (`cos = 0.912`), a single expert flipped at **layer 7** (`expert 41 → 38`), which cascaded into
+  **22 flipped layers** down the 48-layer stack — and yet the final argmax token *still matched*.
+
+That confirms the hypothesis: the rare low-cosine steps are harmless bf16 boundary flips in the router, not a bug in
+graph capture.
+
+---
+
+## 2. Doubling 8 GB Decode Speed: 15.8 → 31.8 tok/s
+
+Because our machine has half the PCIe bandwidth of Machine B, the baseline `bench_graph.py` at 8 GB started at
+**12.15 tok/s** eager and **15.83 tok/s** with CUDA graphs (a 1.30× speedup, matching Machine B's 1.31×).
+
+From there, four changes stacked cleanly to double throughput:
+
+| Step (8 GB VRAM, 4-bit experts) | Decode tok/s | Demand Hit Rate | H2D MB/tok | What changed |
+|---|---:|---:|---:|---|
+| Baseline eager (`bench_graph.py`) | 12.15 | — | — | Fixed KV (590 expert slots) |
+| Baseline CUDA graph (`bench_graph.py`) | 15.83 | — | — | 1.30× from cutting launch overhead |
+| Adaptive KV + `dec.prefill()` + LRU | 23.21 | 74.9% | 230.3 | Stopped reserving 2.4 GiB for short KV → 1,402 slots |
+| + Cross-layer speculative prefetch | 28.19 | 94.0% | 284.2 | Prefetch layer `i+1` experts while layer `i` computes |
+| + **Clock-3 + O(1) cache + early-exit Triton GQA** | **31.82** | **94.0%** | **264.8** | Less CPU overhead, fewer wasted prefetches, faster attention |
+
+### Why speculative prefetch worked so well
+`GraphDecoder` already had hooks to predict layer `i+1`'s experts using `next_gate(x)` and copy them on a side stream
+while layer `i`'s MoE and layer `i+1`'s attention ran. Turning it on cut synchronous demand misses from **96.3 → 23.1
+per token** (a 4.2× drop in PCIe stalls), jumping speed by **+21.5%** (`23.21 → 28.19 tok/s`) even though total PCIe
+traffic rose slightly from mispredictions.
+
+Switching eviction from LRU to **Clock-3** (with an O(1) cache core instead of scanning a numpy array on every miss)
+plus our new **early-exit Triton GQA decode kernel** pushed 8 GB decode to **31.82 tok/s** — **2.01×** faster than the
+baseline CUDA-graph run, and **2.62×** faster than baseline eager.
+
+---
+
+## 3. The 5 GB Cliff: Why LRU Collapses Below 384 Slots
+
+We swept VRAM from 5 GB to 16 GB (4-bit, adaptive KV, CUDA graphs):
+
+| VRAM | Expert Slots | Policy | Prefetch | Decode tok/s | Hit Rate | H2D MB/tok |
+|---:|---:|---|---|---:|---:|---:|
+| 5 GB | 117 (1.9%) | LRU | off | 9.58 | **0.0%** | 918.0 |
+| 5 GB | 117 (1.9%) | **WSA** | off | **11.22** | **15.4%** | 776.8 |
+| 6 GB | 546 (8.9%) | LRU | off | 14.99 | 46.8% | 488.6 |
+| 6 GB | 546 (8.9%) | **Clock-3** | on | **18.67** | **88.3%** | 591.6 |
+| 8 GB | 1,402 (22.8%) | **Clock-3** | on | **31.82** | **94.0%** | 264.8 |
+| 12 GB | 3,116 (50.7%) | LRU | off | 40.97 | 95.5% | 41.3 |
+| 16 GB | 4,829 (78.6%) | LRU | off | 49.57 | 99.7% | 3.1 |
+
+Look at **5 GB**: with LRU, the hit rate wasn't merely low — it was **literally 0.0%** (every single expert missed).
+
+Why? A single token in Qwen3-30B-A3B walks sequentially through **48 layers × 8 experts = 384 experts**. When the cache
+has fewer than 384 slots (here 117), LRU evicts layer 0's experts by the time the token reaches layer 15. When the next
+token comes back to layer 0, everything is gone. Classic cyclic thrashing.
+
+We confirmed this by replaying a 1,008-step routing trace through five cache policies
+([scripts/eval_cache_policies.py](../scripts/eval_cache_policies.py)):
+
+| Slots | LRU | WSA | SLRU | S3-FIFO | Clock-3 |
+|---:|---:|---:|---:|---:|---:|
+| 250 (`< 384`) | 0.00% | **24.24%** | 0.00% | 7.60% | 0.00% |
+| 600 | 52.08% | 41.87% | 15.37% | 51.05% | **53.46%** |
+| 1,100 | 69.77% | 58.08% | 30.65% | 68.42% | **70.40%** |
+| 1,800 | **82.86%** | 73.84% | 81.35% | 81.68% | 82.77% |
+| 2,600 | **90.90%** | 85.87% | 88.74% | 88.94% | 89.82% |
+| 4,000 | **96.06%** | 95.92% | 95.99% | 95.80% | 95.94% |
+
+The rule of thumb is clean:
+- **Below ~400 slots** (very tight VRAM or long context): use **WSA** (frequency-based) so hot experts survive the
+  48-layer sweep. On 5 GB live GPU, WSA immediately jumped hit rate from `0.0% → 15.4%` and speed from
+  **9.58 → 11.22 tok/s (+17.1%)**.
+- **600–1,100 slots**: **Clock-3** slightly edges out LRU and handles prefetch noise well.
+- **1,800+ slots**: plain **LRU** wins.
+
+---
+
+## 4. Long Context (32K on 8 GB) with INT8 KV + Early-Exit Attention
+
+At 8 GB VRAM, the KV cache and the expert cache fight over the same ~4 GiB left after non-expert weights (2.87 GiB).
+At 32K context, a bf16 KV cache takes **3.30 GiB**, leaving only **204 expert slots** — right back inside the `< 384`
+cyclic thrashing zone!
+
+We added two things to `GraphDecoder`:
+1. **Symmetric per-token, per-head INT8 KV cache (`kv_bits=8`)**: stores K and V as `int8` with an `fp16` scale per
+   head per token, cutting KV memory by **1.97×**.
+2. **Early-exit Triton GQA decode attention (`gqa_decode_attn`)**: reads the current position `pos` from a device
+   scalar inside CUDA graphs and stops the KV loop at `pos + 1` instead of scanning all `tmax` slots with a boolean
+   mask.
+
+Measured on 8 GB VRAM (4-bit experts, no prefetch):
+
+| Context (`pos`) | BF16 KV (slots / hit / tok/s) | INT8 KV (slots / hit / tok/s) | Gain |
+|---:|---|---|---:|
+| 1,024 (512) | 1,574 / 87.6% / 34.36 | 1,595 / 88.1% / 32.06 | 0.93× |
+| 4,096 (2,048) | 1,441 / 85.0% / 28.77 | 1,528 / 88.4% / 29.00 | 1.01× |
+| 8,192 (4,096) | 1,264 / 74.8% / 21.27 | 1,438 / 78.0% / 20.80 | 0.98× |
+| 16,384 (8,192) | 911 / 59.6% / 14.80 | 1,259 / 72.3% / **16.42** | **+10.9%** |
+| 32,768 (16,384) | 204 / **0.0%** / 7.37 | **900** / **60.0%** / **11.30** | **+53.3%** |
+
+At 32K context, INT8 KV reclaims **~700 expert slots**, pulling the cache completely out of cyclic thrashing (`0% →
+60%` hit rate), cutting PCIe traffic by 60% (`918 → 367 MB/tok`), and boosting decode speed by **+53.3%** — for a
+tiny perplexity shift (`7.65 → 7.84`).
+
+We also verified **live elastic context resizing** (`4K → 8K → 16K → 4K`) on GPU under the 8 GB cap: every resize
+completed in **0.36–0.42 s** while keeping peak VRAM at `6.66–6.72 GiB`.
+
+---
+
+## 5. Making 3-Bit Faster Than 4-Bit
+
+A surprise from our initial microbenchmark (`scripts/fused_bench.py`): the existing 3-bit Triton kernel took
+**0.176 ms/layer**, more than **2× slower** than the 4-bit kernel (`0.084 ms/layer`), even though 3-bit moves 25% fewer
+bytes!
+
+The culprit was `_q3`: for every single weight element, it issued two separate byte loads (`b0` and `b0 + 1`),
+resulting in 256 byte loads per 128-element group and heavy register pressure (`BLOCK_R = 8`).
+
+Since 8 consecutive 3-bit codes pack into 3 consecutive bytes (24 bits), a 128-element group is cleanly 16 octets = 48
+bytes. Rewriting `_gate_up_kernel3` and `_down_sum_kernel3` in [wisp/kernels.py](../wisp/kernels.py) to load 3 bytes
+per octet and unpack all 8 codes in registers shrank the tile by 8× and cut latency from:
+
+- **Old 3-bit kernel:** `0.176 ms/layer` (`8.4 ms/token`)
+- **New 3-bit kernel:** **`0.077 ms/layer`** (`3.7 ms/token`, **2.29× speedup**) — now faster than 4-bit (`0.084 ms/layer`)!
+
+---
+
+## Reproducing These Experiments
+
+```bash
+export WISP_MODEL=/content/data/Qwen3-30B-A3B
+export WISP_STORES=/content/data/stores
+export WISP_COMPILE=0   # optional on PyTorch 2.14
+
+# 1. Unit tests (41 tests, including INT8 KV & Clock-3)
+python -m pytest -q
+
+# 2. CUDA-graph perplexity (bf16 KV and INT8 KV) + outlier diagnosis
+python scripts/ppl_graph.py --bits 4 --vram-gb 8 --kv-bits 16
+python scripts/ppl_graph.py --bits 4 --vram-gb 8 --kv-bits 8
+python scripts/diagnose_graph_outlier.py --bits 4 --vram-gb 8
+
+# 3. VRAM scaling sweep + Clock-3 + speculative prefetch
+python scripts/bench_vram_sweep.py --bits 4 --vrams 5,6,8,12,16
+python scripts/bench_vram_sweep.py --bits 4 --vrams 5 --policy wsa
+python scripts/bench_vram_sweep.py --bits 4 --vrams 6,8 --policy clock --prefetch
+
+# 4. Long-context (1K–32K) BF16 vs INT8 KV + live elastic resize
+python scripts/bench_longctx.py --bits 4 --vram-gb 8 --kv-bits 16 --ctxs 1024,4096,8192,16384,32768
+python scripts/bench_longctx.py --bits 4 --vram-gb 8 --kv-bits 8  --ctxs 1024,4096,8192,16384,32768 --test-elastic
+
+# 5. Kernel microbenchmark (4-bit vs vectorized 3-bit)
+python scripts/fused_bench.py
+
+# 6. Cache policy simulation on a real routing trace
+python scripts/eval_cache_policies.py --trace data/trace_b4.npz
+```

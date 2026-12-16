@@ -3,7 +3,9 @@
 GIB = 2**30
 
 
-def kv_bytes_per_token(cfg):
+def kv_bytes_per_token(cfg, kv_bits=16):
+    if kv_bits == 8:
+        return 2 * cfg.num_hidden_layers * cfg.num_key_value_heads * (cfg.head_dim + 2)  # K+V int8 + fp16 scale/head
     return 2 * cfg.num_hidden_layers * cfg.num_key_value_heads * cfg.head_dim * 2  # K+V, bf16
 
 
@@ -23,13 +25,14 @@ def plan_slots(
     misc_gib=1.0,
     decode_on_load=False,
     staging_rows=8,
+    kv_bits=16,
 ):
     """Return dict(slots, kv_gib, ...). kv_mode:
     'fixed'    : KV reservation = kv_frac * budget
     'adaptive' : KV reservation = exactly what `ctx` tokens need (+10%): the rest goes to experts
     """
     budget = budget_gib * GIB
-    kv_need = kv_bytes_per_token(cfg) * ctx * 1.1
+    kv_need = kv_bytes_per_token(cfg, kv_bits=kv_bits) * ctx * 1.1
     kv = kv_need if kv_mode == "adaptive" else kv_frac * budget
     kv = max(kv, kv_need)  # admission floor: never starve active requests
     dol = decode_on_load and store.bits < 16

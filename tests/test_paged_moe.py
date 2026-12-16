@@ -30,17 +30,37 @@ def tiny():
     m = AutoModelForCausalLM.from_config(cfg, dtype=torch.bfloat16).cuda().eval()
     with torch.no_grad():  # make experts matter: default init leaves MoE almost irrelevant to the logits
         for layer in m.model.layers:
-            for e in layer.mlp.experts:
-                e.gate_proj.weight.mul_(6)
-                e.up_proj.weight.mul_(6)
-                e.down_proj.weight.mul_(30)
+            exps = layer.mlp.experts
+            if hasattr(exps, "gate_up_proj"):  # transformers >= 5.x fused experts
+                exps.gate_up_proj.mul_(6)
+                exps.down_proj.mul_(30)
+            else:
+                for e in exps:
+                    e.gate_proj.weight.mul_(6)
+                    e.up_proj.weight.mul_(6)
+                    e.down_proj.weight.mul_(30)
     return m, cfg
 
 
+def _extract_layers(model, cfg):
+    layers = []
+    for l in model.model.layers:
+        exps = l.mlp.experts
+        if hasattr(exps, "gate_up_proj"):  # transformers >= 5.x: gate_up_proj [E, 2I, H], down_proj [E, H, I]
+            I = cfg.moe_intermediate_size
+            layers.append(
+                [
+                    (exps.gate_up_proj[e, :I], exps.gate_up_proj[e, I:], exps.down_proj[e])
+                    for e in range(cfg.num_experts)
+                ]
+            )
+        else:
+            layers.append([(e.gate_proj.weight, e.up_proj.weight, e.down_proj.weight) for e in exps])
+    return layers
+
+
 def build(model, cfg, bits, nslots, policy="lru", miss="transfer", prefetch=False, thr=4, dol=False):
-    layers = [
-        [(e.gate_proj.weight, e.up_proj.weight, e.down_proj.weight) for e in l.mlp.experts] for l in model.model.layers
-    ]
+    layers = _extract_layers(model, cfg)
     store = ExpertStore.from_experts(layers, bits, group=32, device="cuda")
     rt = Runtime(store, miss_policy=miss, cpu_threshold=thr, prefetch=prefetch, chunk=4)
     rt.cache = ExpertCache(store, nslots, "cuda", policy, admit_after=1.0, decode_on_load=dol, staging_rows=3)
@@ -138,9 +158,7 @@ def test_static_policy_matches_reference(miss):
     ids = torch.randint(0, 256, (1, 14), device="cuda")
     with torch.no_grad():
         ref = model(ids).logits.float()
-    layers = [
-        [(e.gate_proj.weight, e.up_proj.weight, e.down_proj.weight) for e in l.mlp.experts] for l in model.model.layers
-    ]
+    layers = _extract_layers(model, cfg)
     store = ExpertStore.from_experts(layers, 16, group=32, device="cuda")
     rt = Runtime(store, miss_policy=miss, chunk=4)
     pin = [23, 5, 17, 0, 9, 12]  # arbitrary keys in scrambled order

@@ -174,7 +174,10 @@ def load_skeleton_gptoss(model_dir, rt, device="cuda"):
         p = f"model.layers.{l}.mlp.experts."
         blk.gub.copy_(get(p + "gate_up_proj_bias").to(device))
         blk.db.copy_(get(p + "down_proj_bias").to(device))
-    model.model.rotary_emb = type(model.model.rotary_emb)(config=cfg, device=device)
+    try:
+        model.model.rotary_emb = type(model.model.rotary_emb)(config=cfg, device=device)
+    except TypeError:
+        model.model.rotary_emb = type(model.model.rotary_emb)(config=cfg).to(device)
     model.eval()
     print(
         f"[model] gpt-oss non-expert weights on {device}: {nbytes_of(model) / 2**30:.2f} GiB ({time.time() - t0:.0f}s)",

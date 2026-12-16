@@ -32,9 +32,19 @@ def _get_kv(pk, i):
     return kv[0], kv[1]
 
 
+def _quant_kv(t):
+    """Symmetric per-token, per-head INT8 quantization: [1,Hk,T,D] -> (int8 [1,Hk,T,D], fp16 [1,Hk,T])."""
+    f = t.float()
+    s = (f.abs().amax(dim=-1).clamp_min(1e-5) / 127.0).to(torch.float16)
+    q = (f / s.float().unsqueeze(-1)).round().clamp(-127, 127).to(torch.int8)
+    return q, s
+
+
 class GraphDecoder:
-    def __init__(self, model, rt=None, tmax=2048, use_graph=True):
+    def __init__(self, model, rt=None, tmax=2048, use_graph=True, kv_bits=16):
+        assert kv_bits in (8, 16), f"unsupported kv_bits={kv_bits}"
         self.model, self.rt = model, rt
+        self.kv_bits = kv_bits
         cfg = model.config
         self.L, self.H = cfg.num_hidden_layers, cfg.hidden_size
         self.Hq, self.Hk = cfg.num_attention_heads, cfg.num_key_value_heads
@@ -51,7 +61,7 @@ class GraphDecoder:
         self.use_graph = use_graph and self.cuda
         self.dt = dt
         d = dict(device=self.dev, dtype=dt)
-        self.kc = self.vc = None
+        self.kc = self.vc = self.ks = self.vs = None
         self.ctl = torch.zeros(2, dtype=torch.long, device=self.dev)  # [token, position]
         self.pos = 0
         self._alloc(self.tmax)
@@ -67,17 +77,28 @@ class GraphDecoder:
     def _alloc(self, tmax):
         """(Re)allocate the static KV buffers for `tmax` positions, keeping the first `pos` entries."""
         d = dict(device=self.dev, dtype=self.dt)
-        old_k, old_v, keep = self.kc, self.vc, min(self.pos, tmax)
+        old_k, old_v, old_ks, old_vs, keep = self.kc, self.vc, self.ks, self.vs, min(self.pos, tmax)
         self.kc, self.vc = [], []
+        self.ks, self.vs = ([] if self.kv_bits == 8 else None), ([] if self.kv_bits == 8 else None)
+        kv_dt = torch.int8 if self.kv_bits == 8 else self.dt
         for i in range(self.L):
-            k = torch.zeros(1, self.Hk, tmax, self.D, **d)
-            v = torch.zeros(1, self.Hk, tmax, self.D, **d)
+            k = torch.zeros(1, self.Hk, tmax, self.D, device=self.dev, dtype=kv_dt)
+            v = torch.zeros(1, self.Hk, tmax, self.D, device=self.dev, dtype=kv_dt)
             if old_k is not None and keep:
                 k[:, :, :keep].copy_(old_k[i][:, :, :keep])
                 v[:, :, :keep].copy_(old_v[i][:, :, :keep])
                 old_k[i] = old_v[i] = None  # free layer by layer: peak = old + one layer
             self.kc.append(k)
             self.vc.append(v)
+            if self.kv_bits == 8:
+                ks = torch.zeros(1, self.Hk, tmax, device=self.dev, dtype=torch.float16)
+                vs = torch.zeros(1, self.Hk, tmax, device=self.dev, dtype=torch.float16)
+                if old_ks is not None and keep:
+                    ks[:, :, :keep].copy_(old_ks[i][:, :, :keep])
+                    vs[:, :, :keep].copy_(old_vs[i][:, :, :keep])
+                    old_ks[i] = old_vs[i] = None
+                self.ks.append(ks)
+                self.vs.append(vs)
         self.tmax, self.pos = tmax, keep
         self.ar = torch.arange(tmax, device=self.dev)
         pos = torch.arange(tmax, device=self.dev)[None]
@@ -128,12 +149,26 @@ class GraphDecoder:
                 k = at.k_norm(at.k_proj(xn).view(1, T, Hk, D)).transpose(1, 2)
                 v = at.v_proj(xn).view(1, T, Hk, D).transpose(1, 2)
                 q, k = m.apply_rotary_pos_emb(q, k, cos, sin)
-                self.kc[i][:, :, s0:Lk].copy_(k)
-                self.vc[i][:, :, s0:Lk].copy_(v)
+                if self.kv_bits == 8:
+                    kq, ks = _quant_kv(k)
+                    vq, vs = _quant_kv(v)
+                    self.kc[i][:, :, s0:Lk].copy_(kq)
+                    self.vc[i][:, :, s0:Lk].copy_(vq)
+                    self.ks[i][:, :, s0:Lk].copy_(ks)
+                    self.vs[i][:, :, s0:Lk].copy_(vs)
+                else:
+                    self.kc[i][:, :, s0:Lk].copy_(k)
+                    self.vc[i][:, :, s0:Lk].copy_(v)
                 outs = []
                 for g in range(Hk):  # one KV head at a time: no repeat_kv copy of the whole cache
-                    kk = self.kc[i][:, g : g + 1, :Lk].expand(1, G, Lk, D).contiguous()
-                    vv = self.vc[i][:, g : g + 1, :Lk].expand(1, G, Lk, D).contiguous()
+                    if self.kv_bits == 8:
+                        kh = self.kc[i][:, g : g + 1, :Lk].to(self.dt) * self.ks[i][:, g : g + 1, :Lk, None].to(self.dt)
+                        vh = self.vc[i][:, g : g + 1, :Lk].to(self.dt) * self.vs[i][:, g : g + 1, :Lk, None].to(self.dt)
+                    else:
+                        kh = self.kc[i][:, g : g + 1, :Lk]
+                        vh = self.vc[i][:, g : g + 1, :Lk]
+                    kk = kh.expand(1, G, Lk, D).contiguous()
+                    vv = vh.expand(1, G, Lk, D).contiguous()
                     outs.append(
                         F.scaled_dot_product_attention(
                             q[:, g * G : (g + 1) * G].contiguous(),
@@ -163,15 +198,22 @@ class GraphDecoder:
         pos = self.ctl[1:2]
         cos = self.cos.index_select(0, pos).view(1, 1, D)
         sin = self.sin.index_select(0, pos).view(1, 1, D)
-        from .kernels import rope_decode
+        from .kernels import gqa_decode_attn, rope_decode
 
         q, kk = rope_decode(q, kk, cos, sin)
-        self.kc[i].index_copy_(2, pos, kk)
-        self.vc[i].index_copy_(2, pos, v)
-        mask = (self.ar <= pos).view(1, 1, 1, -1)
-        o = F.scaled_dot_product_attention(
-            q.reshape(1, Hk, G, D), self.kc[i], self.vc[i], attn_mask=mask, scale=getattr(at, "scaling", D**-0.5)
-        )
+        scale = getattr(at, "scaling", D**-0.5)
+        if self.kv_bits == 8:
+            kq, ks = _quant_kv(kk)
+            vq, vs = _quant_kv(v)
+            self.kc[i].index_copy_(2, pos, kq)
+            self.vc[i].index_copy_(2, pos, vq)
+            self.ks[i].index_copy_(2, pos, ks)
+            self.vs[i].index_copy_(2, pos, vs)
+            o = gqa_decode_attn(q, self.kc[i], self.vc[i], pos, scale, self.ks[i], self.vs[i])
+        else:
+            self.kc[i].index_copy_(2, pos, kk)
+            self.vc[i].index_copy_(2, pos, v)
+            o = gqa_decode_attn(q, self.kc[i], self.vc[i], pos, scale)
         hm = h + at.o_proj(o.reshape(1, 1, Hq * D))
         xn2 = L.post_attention_layernorm(hm)
         rw = F.softmax(blk.gate(xn2.view(1, H)), dim=1, dtype=torch.float32)
@@ -249,6 +291,11 @@ class GraphDecoder:
         # whatever was there back, so capturing in the middle of a conversation cannot corrupt the loaded context
         wp = self.tmax - 1
         saved = [(self.kc[i][:, :, wp].clone(), self.vc[i][:, :, wp].clone()) for i in range(self.L)]
+        saved_s = (
+            [(self.ks[i][:, :, wp].clone(), self.vs[i][:, :, wp].clone()) for i in range(self.L)]
+            if self.kv_bits == 8
+            else None
+        )
         self.ctl[0] = 0
         self.ctl[1] = wp
         hn = self.meta_host.numpy()
@@ -267,6 +314,10 @@ class GraphDecoder:
         for i, (kk, vv) in enumerate(saved):
             self.kc[i][:, :, wp].copy_(kk)
             self.vc[i][:, :, wp].copy_(vv)
+        if saved_s is not None:
+            for i, (ks, vs) in enumerate(saved_s):
+                self.ks[i][:, :, wp].copy_(ks)
+                self.vs[i][:, :, wp].copy_(vs)
         pool = torch.cuda.graph_pool_handle()
         graphs = []
         for j in range(self.L + 1):
@@ -288,8 +339,16 @@ class GraphDecoder:
         assert T < self.tmax, f"context {T} >= tmax {self.tmax}"
         for i in range(self.L):
             k, v = _get_kv(pk, i)
-            self.kc[i][:, :, :T].copy_(k)
-            self.vc[i][:, :, :T].copy_(v)
+            if self.kv_bits == 8:
+                kq, ks = _quant_kv(k)
+                vq, vs = _quant_kv(v)
+                self.kc[i][:, :, :T].copy_(kq)
+                self.vc[i][:, :, :T].copy_(vq)
+                self.ks[i][:, :, :T].copy_(ks)
+                self.vs[i][:, :, :T].copy_(vs)
+            else:
+                self.kc[i][:, :, :T].copy_(k)
+                self.vc[i][:, :, :T].copy_(v)
         self.pos = T
 
     @torch.no_grad()

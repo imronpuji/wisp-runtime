@@ -7,14 +7,14 @@ Policies for the dynamic region:
   wsa : evict lowest exponentially-decayed access frequency (working-set style)
 """
 
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 
 import numpy as np
 
 
 class CacheCore:
     def __init__(self, nslots, policy="lru", decay=0.9995, n_static=0, admit_after=2.0):
-        assert policy in ("lru", "wsa", "static"), policy
+        assert policy in ("lru", "wsa", "static", "clock"), policy
         self.nslots, self.policy, self.decay = nslots, policy, decay
         self.n_static, self.admit_after = n_static, admit_after
         self.slot_key = np.full(nslots, -1, dtype=np.int64)
@@ -24,6 +24,9 @@ class CacheCore:
         self.free = list(range(nslots - 1, n_static - 1, -1))
         self.tick, self.inc = 0, 1.0
         self.freq = defaultdict(float)
+        self._lru = OrderedDict()  # slot -> None, O(1) LRU for dynamic slots [n_static, nslots)
+        self._clk_ref = [0] * nslots  # 2-bit saturating counter for Clock-3
+        self._clk_hand = n_static
         self.stats = dict(hits=0, misses=0, evictions=0, calls=0)
 
     # -- clock / frequency ------------------------------------------------
@@ -37,12 +40,19 @@ class CacheCore:
             self.inc /= 1e100
 
     def note(self, keys):
+        pol = self.policy
+        base = self.n_static
         for k in keys:
             self.freq[k] += self.inc
             s = self.key2slot.get(k)
             if s is not None:
                 self.last[s] = self.tick
                 self.score[s] = self.freq[k]
+                if s >= base:
+                    if pol == "lru":
+                        self._lru.move_to_end(s)
+                    elif pol == "clock" and self._clk_ref[s] < 3:
+                        self._clk_ref[s] += 1
 
     def norm_freq(self, k):
         return self.freq.get(k, 0.0) / self.inc
@@ -63,11 +73,40 @@ class CacheCore:
 
     def acquire(self, key, protected):
         """Pick a slot for `key` (evicting if needed, never a slot in `protected`)."""
+        base = self.n_static
         if self.free:
             s = self.free.pop()
+        elif self.policy == "lru":
+            s = None
+            for cand in self._lru:
+                if cand not in protected:
+                    s = cand
+                    break
+            if s is None:
+                raise RuntimeError("no evictable slot: dynamic region smaller than the working request")
+            del self._lru[s]
+            del self.key2slot[int(self.slot_key[s])]
+            self.stats["evictions"] += 1
+        elif self.policy == "clock":
+            dyn = self.nslots - base
+            if dyn <= 0:
+                raise RuntimeError("no evictable slot: dynamic region smaller than the working request")
+            s = None
+            hand = self._clk_hand
+            for _ in range(dyn * 4 + 1):
+                if hand not in protected:
+                    if self._clk_ref[hand] == 0:
+                        s = hand
+                        self._clk_hand = base + (hand - base + 1) % dyn
+                        break
+                    self._clk_ref[hand] -= 1
+                hand = base + (hand - base + 1) % dyn
+            if s is None:
+                raise RuntimeError("no evictable slot: dynamic region smaller than the working request")
+            del self.key2slot[int(self.slot_key[s])]
+            self.stats["evictions"] += 1
         else:
-            base = self.n_static
-            arr = (self.last if self.policy == "lru" else self.score)[base:].copy()
+            arr = (self.last if self.policy == "static" else self.score)[base:].copy()
             for p in protected:
                 if p >= base:
                     arr[p - base] = np.inf
@@ -81,6 +120,11 @@ class CacheCore:
         self.key2slot[key] = s
         self.last[s] = self.tick
         self.score[s] = self.freq[key]
+        if s >= base:
+            if self.policy == "lru":
+                self._lru[s] = None
+            elif self.policy == "clock":
+                self._clk_ref[s] = 0
         return s
 
     # -- high level --------------------------------------------------------
@@ -142,8 +186,13 @@ class CacheCore:
         live = [(int(self.slot_key[s]), s) for s in range(self.nslots) if self.slot_key[s] >= 0]
         live.sort(key=lambda ks: -rank[ks[1]])
         keep = live[:nslots]
+        # Populate in ascending recency so _lru has oldest first, hottest last
         for ns, (k, s) in enumerate(keep):
             nc.slot_key[ns], nc.key2slot[k] = k, ns
             nc.last[ns], nc.score[ns] = self.last[s], self.score[s]
+            nc._clk_ref[ns] = self._clk_ref[s]
+        if self.policy == "lru":
+            for ns in range(len(keep) - 1, -1, -1):
+                nc._lru[ns] = None
         nc.free = list(range(nslots - 1, len(keep) - 1, -1))
         return nc, [(k, ns) for ns, (k, _) in enumerate(keep)]

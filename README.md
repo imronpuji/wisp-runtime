@@ -27,7 +27,7 @@ Qwen3-30B-A3B, 4-bit experts, A100 MIG slice capped to 8 GB, 32 GB host RAM, gre
 
 Quality holds at 4-bit (MMLU 79.0%) and 3-bit (78.0%); 2-bit breaks (22.0%). The 8 GB limit is emulated on a larger
 GPU, and there is no head-to-head comparison with llama.cpp or vLLM yet. Full numbers, methods and caveats:
-[docs/results.md](docs/results.md).
+[docs/results.md](docs/results.md) and the continuation writeup in [docs/continuation.md](docs/continuation.md).
 
 ## Quick start
 
@@ -62,11 +62,10 @@ Details: [docs/architecture.md](docs/architecture.md).
 
 | Part | Status |
 |---|---|
-| Qwen3-30B-A3B, 4-bit and 3-bit experts | measured |
-| CUDA-graph decode | measured; perplexity check pending |
-| Elastic context in `chat.py` | unit-tested on CPU, not yet run on a GPU |
+| Qwen3-30B-A3B, 4-bit and 3-bit experts | measured (vectorized 3-bit kernel 2.29× faster) |
+| CUDA-graph decode | measured; perplexity verified (7.653 vs 7.545 eager) |
+| Elastic context & INT8 KV (up to 32K on 8 GB) | measured on GPU (+53% at 32K with INT8 KV) |
 | gpt-oss-20b adapter | unit-tested on CPU, not yet run on a GPU; slow PyTorch path |
-| Long context (32K+), KV quantization, KV paging | not started |
 | Comparison with llama.cpp and vLLM offloading | not measured |
 
 ## Project layout

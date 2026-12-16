@@ -95,6 +95,69 @@ transfer it saved.
 ## Not measured yet
 
 - Comparison with llama.cpp and vLLM CPU offloading on the same machine.
-- Speed versus VRAM (4–16 GB) on the fused path, and 3-bit with CUDA graphs.
-- Long context (H5), elastic context in `chat.py`, and the gpt-oss adapter on a GPU.
+- 3-bit experts with CUDA graphs across VRAM budgets (4–16 GB).
+- gpt-oss-20b adapter on a GPU and fused Triton kernels for it.
 - A real 8 GB card instead of a capped larger GPU.
+
+## Continuation experiments (Machine C: A100-SXM4-40GB, 12.3 GB/s PCIe)
+
+Measured on an A100-SXM4-40GB (83 GiB host RAM, PCIe H2D 11.4–12.3 GB/s, PyTorch 2.14, Triton 3.8, Transformers 5.24),
+Qwen3-30B-A3B, 4-bit experts, greedy decode, unless noted.
+
+### CUDA-graph perplexity and outlier diagnosis
+
+- **`ppl_graph.py`** (12 prompts, 869 scored tokens, 4-bit, 8 GB):
+  - Eager (bf16 KV): mean NLL **2.0208** (PPL **7.545**)
+  - CUDA graph (bf16 KV): mean NLL **2.0351** (PPL **7.653**, +0.014 NLL; median cosine **0.99940**)
+  - CUDA graph (INT8 KV): mean NLL **2.0598** (PPL **7.844**, +0.025 NLL vs graph bf16; median cosine **0.99865**)
+- **`diagnose_graph_outlier.py`** (6 prompts × 48 steps = 288 steps):
+  - Top-1 agreement **96.9%**, graph top-1 inside eager top-5 **100.0%**, min cosine **0.91225**.
+  - **26/26 (100%)** of steps with cosine `< 0.995` had at least one expert-routing flip; the worst step (`cos=0.912`)
+    flipped one expert at layer 7 which cascaded into 22 layers, yet still matched top-1. This confirms the near-tie
+    hypothesis above.
+
+### VRAM scaling (5–16 GB), speculative prefetch, and cache policies
+
+Baseline `bench_graph.py` (fixed KV, 8 GB, LRU, no prefetch) on Machine C: **12.15 tok/s** eager → **15.83 tok/s**
+CUDA graph (**1.30×**). With adaptive KV (`dec.prefill()`), O(1) LRU / Clock-3, early-exit Triton GQA decode attention,
+and cross-layer speculative prefetch (`prefetch=True`):
+
+| VRAM | Slots | Policy | Prefetch | Decode tok/s | Demand hit | H2D MB/tok | Peak VRAM |
+|---:|---:|---|---|---:|---:|---:|---:|
+| 5 GB | 117 (1.9%) | LRU | off | 9.58 | 0.0% | 918.0 | 3.61 GiB |
+| 5 GB | 117 (1.9%) | WSA | off | **11.22** | **15.4%** | 776.8 | 3.61 GiB |
+| 6 GB | 546 (8.9%) | LRU | off | 14.99 | 46.8% | 488.6 | 4.62 GiB |
+| 6 GB | 546 (8.9%) | Clock-3 | on | **18.67** | **88.3%** | 591.6 | 4.61 GiB |
+| 8 GB | 1,402 (22.8%) | LRU | off | 23.21 | 74.9% | 230.3 | 6.62 GiB |
+| 8 GB | 1,402 (22.8%) | LRU | on | 28.19 | 94.0% | 284.2 | 6.61 GiB |
+| 8 GB | 1,402 (22.8%) | Clock-3 | on | **31.82** | **94.0%** | 264.8 | 6.62 GiB |
+| 12 GB | 3,116 (50.7%) | LRU | off | 40.97 | 95.5% | 41.3 | 10.63 GiB |
+| 16 GB | 4,829 (78.6%) | LRU | off | 49.57 | 99.7% | 3.1 | 14.64 GiB |
+
+Trace-driven cache policy simulation (`eval_cache_policies.py`, 1,008 decode steps across 16 prompts) explains the 5 GB
+result: when `slots < L × k` (384 experts/token), LRU, SLRU, and Clock-3 collapse to **0.0% hit rate** due to cyclic
+thrashing across the 48 layers, while frequency-based **WSA** retains **24.2%** hit rate (250 slots). At 600–1,100 slots
+Clock-3 edges out LRU (`53.5%` vs `52.1%` at 600 slots); at 1,800+ slots plain LRU wins.
+
+### Long context (H5): INT8 KV cache + early-exit Triton decode attention (8 GB, 4-bit)
+
+Symmetric per-token, per-head INT8 KV (`kv_bits=8`) cuts KV memory by **1.97×**, returning ~700 expert slots at 32K
+context. Both paths use the early-exit Triton GQA decode attention kernel (`gqa_decode_attn`) which skips KV positions
+`> pos` inside CUDA graphs:
+
+| Context (`pos`) | BF16 KV slots / hit / tok/s | INT8 KV slots / hit / tok/s | Speedup |
+|---:|---|---|---:|
+| 1,024 (512) | 1,574 / 87.6% / 34.36 | 1,595 / 88.1% / 32.06 | 0.93× |
+| 4,096 (2,048) | 1,441 / 85.0% / 28.77 | 1,528 / 88.4% / 29.00 | 1.01× |
+| 8,192 (4,096) | 1,264 / 74.8% / 21.27 | 1,438 / 78.0% / 20.80 | 0.98× |
+| 16,384 (8,192) | 911 / 59.6% / 14.80 | 1,259 / 72.3% / **16.42** | **1.11×** |
+| 32,768 (16,384) | 204 / 0.0% / 7.37 | 900 / **60.0%** / **11.30** | **1.53×** |
+
+Live elastic context resizing (`4K → 8K → 16K → 4K`) was verified on GPU under the 8 GB cap (peak `6.72 GiB`,
+`0.36–0.42 s` per resize).
+
+### Vectorized 3-bit Triton kernel
+
+Rewriting `_gate_up_kernel3` and `_down_sum_kernel3` in `wisp/kernels.py` to unpack 8 codes from 3 contiguous bytes
+(`BLOCK_R=32` / `8×` smaller register tile) cut single-layer MoE decode latency (`fused_bench.py`) from
+**0.176 ms/layer** to **0.077 ms/layer (2.29× faster)**, making 3-bit faster than 4-bit (**0.084 ms/layer**).
