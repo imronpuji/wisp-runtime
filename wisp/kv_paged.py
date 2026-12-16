@@ -16,19 +16,55 @@ from collections import OrderedDict
 import torch
 import torch.nn.functional as F
 
-from .kernels import kv_append_int8, paged_gqa_decode_int8, rope_decode
+from .kernels import (
+    kv_append_int4,
+    kv_append_int8,
+    paged_gqa_decode_int4,
+    paged_gqa_decode_int8,
+    rope_decode,
+)
+
+
+def make_hadamard_bdr(block: int = 32, device="cuda", dtype=torch.bfloat16) -> torch.Tensor:
+    """Normalized orthogonal symmetric Sylvester Hadamard matrix H_b (H^T = H, H^2 = I) for SAW-INT4 BDR."""
+    h = torch.ones((1, 1), dtype=torch.float32)
+    while h.shape[0] < block:
+        h = torch.cat([torch.cat([h, h], dim=1), torch.cat([h, -h], dim=1)], dim=0)
+    h = h * (block**-0.5)
+    return h.to(device=device, dtype=dtype).contiguous()
+
+
+def apply_bdr(x: torch.Tensor, h_mat: torch.Tensor) -> torch.Tensor:
+    """Apply Block-Diagonal Hadamard Rotation (SAW-INT4 arXiv:2604.19157) along last dim D."""
+    b = h_mat.shape[0]
+    shape = x.shape
+    return torch.matmul(x.reshape(*shape[:-1], shape[-1] // b, b), h_mat).reshape(shape)
 
 
 def quant_kv_int8(t: torch.Tensor):
-    """Symmetric per-token, per-head INT8 quantization: [..., D] -> (int8 [..., D], fp16 [...]).
-
-    Runs in the input dtype (bf16/fp16) instead of upcasting 100M+ prefill activations to fp32:
-    halves memory traffic while keeping the exact same INT8 grid (scale in fp16).
-    """
+    """Symmetric per-token, per-head INT8 quantization: [..., D] -> (int8 [..., D], fp16 [...])."""
     s = (t.abs().amax(dim=-1).clamp_min(1e-5) * (1.0 / 127.0)).to(torch.float16)
     inv = (1.0 / s.to(t.dtype)).unsqueeze(-1)
     q = (t * inv).round_().clamp_(-127, 127).to(torch.int8)
     return q, s
+
+
+def quant_kv_int4(t: torch.Tensor):
+    """Symmetric per-token, per-head split-half packed INT4: [..., D] -> (uint8 [..., D//2], fp16 [...])."""
+    D = t.shape[-1]
+    hd = D // 2
+    s = (t.abs().amax(dim=-1).clamp_min(1e-5) * (1.0 / 7.0)).to(torch.float16)
+    inv = (1.0 / s.to(t.dtype)).unsqueeze(-1)
+    u4 = ((t * inv).round_().clamp_(-7, 7) + 8).to(torch.uint8)
+    packed = u4[..., :hd] | (u4[..., hd:] << 4)
+    return packed, s
+
+
+def dequant_kv_int4(packed: torch.Tensor, s: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+    """Unpack split-half INT4 [..., D//2] uint8 + fp16 scale [...] -> [..., D] dtype."""
+    lo = (packed & 0x0F).to(dtype) - 8.0
+    hi = (packed >> 4).to(dtype) - 8.0
+    return torch.cat([lo, hi], dim=-1) * s.to(dtype).unsqueeze(-1)
 
 
 class SparsePagedKV:
@@ -48,12 +84,18 @@ class SparsePagedKV:
         device: str = "cuda",
         pin: bool = True,
         max_active_pages: int | None = None,
+        kv_bits: int = 8,
+        kascade_stride: int = 1,
     ):
         assert max_tokens % page_size == 0
+        assert kv_bits in (4, 8), f"kv_bits must be 4 or 8, got {kv_bits}"
         base_active = top_k_pages + sink_pages + recent_pages + 1  # +1 for active tail slot 0
         self.max_active = max(base_active, int(max_active_pages or 0))
         assert gpu_pages >= self.max_active + 1, "gpu_pages too small for active set"
         self.L, self.Hk, self.D = n_layers, n_kv_heads, head_dim
+        self.kv_bits = int(kv_bits)
+        self.kascade_stride = max(1, int(kascade_stride))
+        self._anchor_pages: list[int] | None = None
         self.max_tokens = max_tokens
         self.P = page_size
         self.max_pages = max_tokens // page_size
@@ -64,9 +106,11 @@ class SparsePagedKV:
         self.dev = torch.device(device)
         self.cuda = self.dev.type == "cuda"
         use_pin = pin and self.cuda
+        self.kv_dim = self.D if self.kv_bits == 8 else (self.D // 2)
+        self.H_rot = make_hadamard_bdr(self.D, device=self.dev, dtype=torch.bfloat16) if self.kv_bits == 4 else None
 
-        # Flat 1-DMA byte offsets per page
-        kv_bytes = self.Hk * self.P * self.D
+        # Flat 1-DMA byte offsets per page (SAW-INT4 halves KV storage & bandwidth!)
+        kv_bytes = self.Hk * self.P * self.kv_dim
         sc_bytes = self.Hk * self.P * 2
         self.v_off = kv_bytes
         self.ks_off = 2 * kv_bytes
@@ -136,9 +180,13 @@ class SparsePagedKV:
         self.layer_top_k = ltopk
 
     def _k_view(self, page_u8: torch.Tensor):
+        if self.kv_bits == 4:
+            return page_u8[: self.v_off].view(self.Hk, self.P, self.kv_dim)
         return page_u8[: self.v_off].view(torch.int8).view(self.Hk, self.P, self.D)
 
     def _v_view(self, page_u8: torch.Tensor):
+        if self.kv_bits == 4:
+            return page_u8[self.v_off : self.ks_off].view(self.Hk, self.P, self.kv_dim)
         return page_u8[self.v_off : self.ks_off].view(torch.int8).view(self.Hk, self.P, self.D)
 
     def _ks_view(self, page_u8: torch.Tensor):
@@ -287,8 +335,14 @@ class SparsePagedKV:
         """
         T, P = k.shape[2], self.P
         k_bh, v_bh = k[0], v[0]
-        kq, ks = quant_kv_int8(k_bh)
-        vq, vs = quant_kv_int8(v_bh)
+        if self.kv_bits == 4:
+            k_bh = apply_bdr(k_bh, self.H_rot)
+            v_bh = apply_bdr(v_bh, self.H_rot)
+            kq, ks = quant_kv_int4(k_bh)
+            vq, vs = quant_kv_int4(v_bh)
+        else:
+            kq, ks = quant_kv_int8(k_bh)
+            vq, vs = quant_kv_int8(v_bh)
         off = 0
 
         # Fast path: page-aligned bulk full pages
@@ -306,11 +360,12 @@ class SparsePagedKV:
             )
             # Pack all n_full pages into a single contiguous [n_full, page_bytes] GPU buffer
             buf = torch.empty((n_full, self.page_bytes), dtype=torch.uint8, device=self.dev)
-            buf[:, : self.v_off].view(torch.int8).view(n_full, self.Hk, P, self.D).copy_(
-                kq[:, :n_tok, :].view(self.Hk, n_full, P, self.D).transpose(0, 1)
+            kv_dt = torch.uint8 if self.kv_bits == 4 else torch.int8
+            buf[:, : self.v_off].view(kv_dt).view(n_full, self.Hk, P, self.kv_dim).copy_(
+                kq[:, :n_tok, :].view(self.Hk, n_full, P, self.kv_dim).transpose(0, 1)
             )
-            buf[:, self.v_off : self.ks_off].view(torch.int8).view(n_full, self.Hk, P, self.D).copy_(
-                vq[:, :n_tok, :].view(self.Hk, n_full, P, self.D).transpose(0, 1)
+            buf[:, self.v_off : self.ks_off].view(kv_dt).view(n_full, self.Hk, P, self.kv_dim).copy_(
+                vq[:, :n_tok, :].view(self.Hk, n_full, P, self.kv_dim).transpose(0, 1)
             )
             buf[:, self.ks_off : self.vs_off].view(torch.float16).view(n_full, self.Hk, P).copy_(
                 ks[:, :n_tok].view(self.Hk, n_full, P).transpose(0, 1)
@@ -360,21 +415,39 @@ class SparsePagedKV:
 
     @torch.no_grad()
     def decode_attn(self, l: int, q: torch.Tensor, k_new: torch.Tensor, v_new: torch.Tensor, pos: int, scale: float):
-        """Standalone eager 1-token decode attention (updates Quest pages + runs fused paged kernel)."""
+        """Standalone eager 1-token decode attention (SAW-INT4 + FOSCAR / INT8 + Kascade anchor reuse)."""
         P = self.P
         pid, in_p = pos // P, pos % P
         ctl = torch.tensor([0, pos, pid, in_p], dtype=torch.int64, device=self.dev)
-        kv_append_int8(
-            k_new, v_new, self.gpu_pool[l], self.k_min[l], self.k_max[l], ctl, P, self.v_off, self.ks_off, self.vs_off
-        )
-        hist_pages = self._select_pages(l, q, pid)
+        if self.kv_bits == 4:
+            q_in = apply_bdr(q, self.H_rot)
+            k_in = apply_bdr(k_new, self.H_rot)
+            v_in = apply_bdr(v_new, self.H_rot)
+            kv_append_int4(
+                k_in, v_in, self.gpu_pool[l], self.k_min[l], self.k_max[l], ctl, P, self.v_off, self.ks_off, self.vs_off
+            )
+        else:
+            q_in = q
+            kv_append_int8(
+                k_new, v_new, self.gpu_pool[l], self.k_min[l], self.k_max[l], ctl, P, self.v_off, self.ks_off, self.vs_off
+            )
+
+        # Kascade (Microsoft Research 2025) cross-layer anchor index reuse
+        if self.kascade_stride > 1 and (l % self.kascade_stride != 0) and self._anchor_pages is not None:
+            hist_pages = self._anchor_pages
+        else:
+            hist_pages = self._select_pages(l, q_in, pid)
+            if self.kascade_stride > 1:
+                self._anchor_pages = hist_pages
+            self.stats["kv_rescores"] += 1
+
         hist_slots = self._ensure_pages(l, hist_pages) if hist_pages else []
         self.update_active_table(l, hist_slots)
         self.stats["kv_calls"] += 1
-        self.stats["kv_rescores"] += 1
         self.stats["kv_pages_attended"] += len(hist_slots) + 1
-        out = paged_gqa_decode_int8(
-            q,
+        fn = paged_gqa_decode_int4 if self.kv_bits == 4 else paged_gqa_decode_int8
+        out = fn(
+            q_in,
             self.gpu_pool[l],
             self.active_slots[l],
             self.active_n[l : l + 1],
@@ -386,6 +459,8 @@ class SparsePagedKV:
             self.ks_off,
             self.vs_off,
         )
+        if self.kv_bits == 4:
+            out = apply_bdr(out, self.H_rot)
         if in_p + 1 == P:
             self.flush_tail_page(l, pid)
         return out
@@ -456,9 +531,16 @@ class SparsePagedKV:
         pool_n = min(16, n_pages)
         kp = (torch.randn((pool_n, self.Hk, self.P, self.D), generator=g, device=self.dev) * 0.5).to(torch.bfloat16)
         vp = (torch.randn((pool_n, self.Hk, self.P, self.D), generator=g, device=self.dev) * 0.5).to(torch.bfloat16)
-        kmin_p, kmax_p = kp.amin(dim=2), kp.amax(dim=2)
-        kq_p, ks_p = quant_kv_int8(kp)
-        vq_p, vs_p = quant_kv_int8(vp)
+        if self.kv_bits == 4:
+            kp = apply_bdr(kp, self.H_rot)
+            vp = apply_bdr(vp, self.H_rot)
+            kmin_p, kmax_p = kp.amin(dim=2), kp.amax(dim=2)
+            kq_p, ks_p = quant_kv_int4(kp)
+            vq_p, vs_p = quant_kv_int4(vp)
+        else:
+            kmin_p, kmax_p = kp.amin(dim=2), kp.amax(dim=2)
+            kq_p, ks_p = quant_kv_int8(kp)
+            vq_p, vs_p = quant_kv_int8(vp)
         # Pack `pool_n` flat pages once on CPU
         packed = torch.zeros((pool_n, self.page_bytes), dtype=torch.uint8)
         for j in range(pool_n):
@@ -559,7 +641,9 @@ class SparsePagedDecoder:
             o = F.scaled_dot_product_attention(q, k, v, is_causal=True, scale=scale, enable_gqa=True)
             o = o.transpose(1, 2).reshape(1, T, Hq * D)
         else:
-            q_rep = q[:, :, -min(32, T) :, :]
+            use_i4 = self.kv.kv_bits == 4
+            q_att = apply_bdr(q, self.kv.H_rot) if use_i4 else q
+            q_rep = q_att[:, :, -min(32, T) :, :]
             n_hp = s0 // P
             hp = self.kv._select_pages(i, q_rep, n_hp)
             hs = self.kv._ensure_pages(i, hp) if hp else []
@@ -569,37 +653,44 @@ class SparsePagedDecoder:
                 idx_t = torch.as_tensor(hs, dtype=torch.long, device=self.dev)
                 pgs = self.kv.gpu_pool[i].index_select(0, idx_t)
                 M = len(hs)
-                kq = pgs[:, : self.kv.v_off].view(torch.int8).view(M, Hk, P, D).to(self.dt)
-                ks = pgs[:, self.kv.ks_off : self.kv.vs_off].view(torch.float16).view(M, Hk, P, 1).to(self.dt)
-                vq = pgs[:, self.kv.v_off : self.kv.ks_off].view(torch.int8).view(M, Hk, P, D).to(self.dt)
-                vs = pgs[:, self.kv.vs_off : self.kv.page_bytes].view(torch.float16).view(M, Hk, P, 1).to(self.dt)
-                ks_list.append((kq * ks).transpose(0, 1).reshape(Hk, M * P, D))
-                vs_list.append((vq * vs).transpose(0, 1).reshape(Hk, M * P, D))
+                ks = pgs[:, self.kv.ks_off : self.kv.vs_off].view(torch.float16).view(M, Hk, P)
+                vs = pgs[:, self.kv.vs_off : self.kv.page_bytes].view(torch.float16).view(M, Hk, P)
+                if use_i4:
+                    kp = pgs[:, : self.kv.v_off].view(M, Hk, P, self.kv.kv_dim)
+                    vp = pgs[:, self.kv.v_off : self.kv.ks_off].view(M, Hk, P, self.kv.kv_dim)
+                    ks_list.append(dequant_kv_int4(kp, ks, self.dt).transpose(0, 1).reshape(Hk, M * P, D))
+                    vs_list.append(dequant_kv_int4(vp, vs, self.dt).transpose(0, 1).reshape(Hk, M * P, D))
+                else:
+                    kq = pgs[:, : self.kv.v_off].view(torch.int8).view(M, Hk, P, D).to(self.dt)
+                    vq = pgs[:, self.kv.v_off : self.kv.ks_off].view(torch.int8).view(M, Hk, P, D).to(self.dt)
+                    ks_list.append((kq * ks.to(self.dt).unsqueeze(-1)).transpose(0, 1).reshape(Hk, M * P, D))
+                    vs_list.append((vq * vs.to(self.dt).unsqueeze(-1)).transpose(0, 1).reshape(Hk, M * P, D))
             rem = s0 % P
             if rem > 0:
                 pg0 = self.kv.gpu_rows[i][0]
-                ks_list.append(
-                    self.kv._k_view(pg0)[:, :rem].to(self.dt) * self.kv._ks_view(pg0)[:, :rem].to(self.dt).unsqueeze(-1)
-                )
-                vs_list.append(
-                    self.kv._v_view(pg0)[:, :rem].to(self.dt) * self.kv._vs_view(pg0)[:, :rem].to(self.dt).unsqueeze(-1)
-                )
+                if use_i4:
+                    ks_list.append(dequant_kv_int4(self.kv._k_view(pg0)[:, :rem], self.kv._ks_view(pg0)[:, :rem], self.dt))
+                    vs_list.append(dequant_kv_int4(self.kv._v_view(pg0)[:, :rem], self.kv._vs_view(pg0)[:, :rem], self.dt))
+                else:
+                    ks_list.append(
+                        self.kv._k_view(pg0)[:, :rem].to(self.dt) * self.kv._ks_view(pg0)[:, :rem].to(self.dt).unsqueeze(-1)
+                    )
+                    vs_list.append(
+                        self.kv._v_view(pg0)[:, :rem].to(self.dt) * self.kv._vs_view(pg0)[:, :rem].to(self.dt).unsqueeze(-1)
+                    )
             if not ks_list:
-                # No cached past tokens: pure causal self-attention.
                 o = F.scaled_dot_product_attention(q, k, v, is_causal=True, scale=scale, enable_gqa=True)
             else:
-                # Split past (full, no mask) + current chunk (causal) into two FlashAttention calls,
-                # then combine with exact online-softmax logsumexp weights.
-                # Avoids PyTorch SDPA's arbitrary bool-mask fallback (math/cuDNN ~3.3ms vs 1.38ms!).
                 G = Hq // Hk
-                qc = q.contiguous()
+                qc = q_att.contiguous()
+                k_cur = apply_bdr(k, self.kv.H_rot) if use_i4 else k
+                v_cur = apply_bdr(v, self.kv.H_rot) if use_i4 else v
                 kp_c = torch.cat(ks_list, dim=1).unsqueeze(0)
                 vp_c = torch.cat(vs_list, dim=1).unsqueeze(0)
-                # Flash kernel requires equal Q/K head counts -> expand GQA KV heads (cheap contiguous copy).
                 kp_e = kp_c.repeat_interleave(G, dim=1) if G > 1 else kp_c
                 vp_e = vp_c.repeat_interleave(G, dim=1) if G > 1 else vp_c
-                kse = k.repeat_interleave(G, dim=1) if G > 1 else k
-                vse = v.repeat_interleave(G, dim=1) if G > 1 else v
+                kse = k_cur.repeat_interleave(G, dim=1) if G > 1 else k_cur
+                vse = v_cur.repeat_interleave(G, dim=1) if G > 1 else v_cur
                 _flash = torch.ops.aten._scaled_dot_product_flash_attention
                 op_, lse_p, *_ = _flash(qc, kp_e, vp_e, 0.0, False, False, scale=scale)
                 os_, lse_s, *_ = _flash(qc, kse, vse, 0.0, True, False, scale=scale)
@@ -607,6 +698,8 @@ class SparsePagedDecoder:
                 wa = torch.exp(lse_p - Mx).unsqueeze(-1)
                 wb = torch.exp(lse_s - Mx).unsqueeze(-1)
                 o = ((op_.float() * wa + os_.float() * wb) / (wa + wb)).to(q.dtype)
+                if use_i4:
+                    o = apply_bdr(o, self.kv.H_rot)
             o = o.transpose(1, 2).reshape(1, T, Hq * D)
         if qkvo is not None:
             return h + F.linear(o, wo, bo)
@@ -863,23 +956,45 @@ class SparsePagedDecoder:
         v = at.v_proj(xn).view(1, 1, Hk, D).transpose(1, 2).contiguous()
         cos, sin = self._rotary(self.ctl[1:2].view(1, 1))
         q, kk = rope_decode(q, kk, cos, sin)
-        kv_append_int8(
-            kk, v, kv.gpu_pool[i], kv.k_min[i], kv.k_max[i], self.ctl, kv.P, kv.v_off, kv.ks_off, kv.vs_off
-        )
         scale = getattr(at, "scaling", D**-0.5)
-        o = paged_gqa_decode_int8(
-            q,
-            kv.gpu_pool[i],
-            kv.active_slots[i],
-            kv.active_n[i : i + 1],
-            self.ctl[3:4],
-            scale,
-            Hk,
-            kv.P,
-            kv.v_off,
-            kv.ks_off,
-            kv.vs_off,
-        )
+        if kv.kv_bits == 4:
+            q_in = apply_bdr(q, kv.H_rot)
+            k_in = apply_bdr(kk, kv.H_rot)
+            v_in = apply_bdr(v, kv.H_rot)
+            kv_append_int4(
+                k_in, v_in, kv.gpu_pool[i], kv.k_min[i], kv.k_max[i], self.ctl, kv.P, kv.v_off, kv.ks_off, kv.vs_off
+            )
+            o = paged_gqa_decode_int4(
+                q_in,
+                kv.gpu_pool[i],
+                kv.active_slots[i],
+                kv.active_n[i : i + 1],
+                self.ctl[3:4],
+                scale,
+                Hk,
+                kv.P,
+                kv.v_off,
+                kv.ks_off,
+                kv.vs_off,
+            )
+            o = apply_bdr(o, kv.H_rot)
+        else:
+            kv_append_int8(
+                kk, v, kv.gpu_pool[i], kv.k_min[i], kv.k_max[i], self.ctl, kv.P, kv.v_off, kv.ks_off, kv.vs_off
+            )
+            o = paged_gqa_decode_int8(
+                q,
+                kv.gpu_pool[i],
+                kv.active_slots[i],
+                kv.active_n[i : i + 1],
+                self.ctl[3:4],
+                scale,
+                Hk,
+                kv.P,
+                kv.v_off,
+                kv.ks_off,
+                kv.vs_off,
+            )
         hm = h + at.o_proj(o.reshape(1, 1, Hq * D))
         xn2 = L.post_attention_layernorm(hm)
         rw = F.softmax(F.linear(xn2.view(1, H), blk.gate.weight), dim=1, dtype=torch.float32)

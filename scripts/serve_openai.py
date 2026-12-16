@@ -309,7 +309,8 @@ KV_CACHE_DIR = os.environ.get("WISP_KV_CACHE_DIR", "/dev/shm/wisp_kv_cache")
 
 def _prefix_key(ids) -> str:
     tag = os.path.basename(os.path.normpath(STATE.get("model_dir", "")))
-    return hashlib.sha256((tag + ":" + ",".join(map(str, ids[:256]))).encode()).hexdigest()[:16]
+    kvb = STATE["kv"].kv_bits if STATE.get("kv") is not None else 8
+    return hashlib.sha256((f"{tag}:kv{kvb}:" + ",".join(map(str, ids[:256]))).encode()).hexdigest()[:16]
 
 
 def _maybe_restore_snapshot(kv, ids, cur_reuse: int) -> int:
@@ -649,6 +650,8 @@ def main():
     ap.add_argument("--vram-gb", type=float, default=8.0)
     ap.add_argument("--max-ctx", type=int, default=131072)
     ap.add_argument("--rescore-every", type=int, default=8)
+    ap.add_argument("--kv-bits", type=int, default=4, choices=(4, 8), help="KV cache precision: 4 (SAW-INT4 + FOSCAR) or 8 (INT8)")
+    ap.add_argument("--kascade-stride", type=int, default=4, help="Kascade cross-layer anchor reuse stride (1=every layer)")
     ap.add_argument("--spec-draft", type=int, default=0, help="Experimental SuffixDecoding max draft tokens (0 disables; default 0 for 128-expert MoE)")
     ap.add_argument("--port", type=int, default=8001)
     ap.add_argument("--model-id", default="wisp-qwen3-coder-30b-a3b")
@@ -670,6 +673,8 @@ def main():
         device="cuda",
         pin=True,
         max_active_pages=96,
+        kv_bits=a.kv_bits,
+        kascade_stride=a.kascade_stride,
     )
     GIB = 2**30
     free_exp = a.vram_gb * GIB - nonexp - kv.gpu_bytes - 1.35 * GIB

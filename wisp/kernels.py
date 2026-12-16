@@ -698,6 +698,212 @@ def paged_gqa_decode_int8(q, pool_l, slots, n_pages_t, in_p_t, scale, hk, page_s
 
 
 # ---------------------------------------------------------------------------------------------
+# SAW-INT4 (arXiv:2604.19157) + FOSCAR Affine Folding (arXiv:2611.09722) Paged INT4 KV Kernels
+# Split-half packing: byte[d] = (u4[d] & 0xF) | (u4[d + D//2] << 4), u4 = q_sym + 8 in [1..15].
+# ---------------------------------------------------------------------------------------------
+@triton.jit
+def _kv_append_int4_kernel(
+    k_ptr,
+    v_ptr,
+    pool_ptr,
+    kmin_ptr,
+    kmax_ptr,
+    ctl_ptr,
+    HK: tl.constexpr,
+    PAGE_SIZE: tl.constexpr,
+    D: tl.constexpr,
+    HALF_D: tl.constexpr,
+    MAX_PAGES: tl.constexpr,
+    V_OFF: tl.constexpr,
+    KS_OFF: tl.constexpr,
+    VS_OFF: tl.constexpr,
+):
+    """Quantize 1 rotated token (k, v) to packed split-half INT4 in tail slot 0 + update Quest k_min/k_max."""
+    hk = tl.program_id(0)
+    pid = tl.load(ctl_ptr + 2).to(tl.int64)
+    in_p = tl.load(ctl_ptr + 3).to(tl.int64)
+    dh = tl.arange(0, HALF_D)
+
+    base_in = hk.to(tl.int64) * D
+    k_lo = tl.load(k_ptr + base_in + dh).to(tl.float32)
+    k_hi = tl.load(k_ptr + base_in + HALF_D + dh).to(tl.float32)
+    v_lo = tl.load(v_ptr + base_in + dh).to(tl.float32)
+    v_hi = tl.load(v_ptr + base_in + HALF_D + dh).to(tl.float32)
+
+    k_max_abs = tl.maximum(tl.max(tl.abs(k_lo), axis=0), tl.max(tl.abs(k_hi), axis=0))
+    v_max_abs = tl.maximum(tl.max(tl.abs(v_lo), axis=0), tl.max(tl.abs(v_hi), axis=0))
+    ks16 = (tl.maximum(k_max_abs, 1e-5) / 7.0).to(tl.float16)
+    vs16 = (tl.maximum(v_max_abs, 1e-5) / 7.0).to(tl.float16)
+    ks_f = ks16.to(tl.float32)
+    vs_f = vs16.to(tl.float32)
+
+    qkl = k_lo / ks_f
+    qkl = tl.where(qkl >= 0.0, tl.floor(qkl + 0.5), tl.ceil(qkl - 0.5))
+    qkl = (tl.maximum(tl.minimum(qkl, 7.0), -7.0) + 8.0).to(tl.uint8)
+    qkh = k_hi / ks_f
+    qkh = tl.where(qkh >= 0.0, tl.floor(qkh + 0.5), tl.ceil(qkh - 0.5))
+    qkh = (tl.maximum(tl.minimum(qkh, 7.0), -7.0) + 8.0).to(tl.uint8)
+    k_pack = qkl | (qkh << 4)
+
+    qvl = v_lo / vs_f
+    qvl = tl.where(qvl >= 0.0, tl.floor(qvl + 0.5), tl.ceil(qvl - 0.5))
+    qvl = (tl.maximum(tl.minimum(qvl, 7.0), -7.0) + 8.0).to(tl.uint8)
+    qvh = v_hi / vs_f
+    qvh = tl.where(qvh >= 0.0, tl.floor(qvh + 0.5), tl.ceil(qvh - 0.5))
+    qvh = (tl.maximum(tl.minimum(qvh, 7.0), -7.0) + 8.0).to(tl.uint8)
+    v_pack = qvl | (qvh << 4)
+
+    k_dst = pool_ptr + (hk.to(tl.int64) * PAGE_SIZE + in_p) * HALF_D + dh
+    v_dst = (pool_ptr + V_OFF) + (hk.to(tl.int64) * PAGE_SIZE + in_p) * HALF_D + dh
+    ks_dst = (pool_ptr + KS_OFF).to(tl.pointer_type(tl.float16)) + hk.to(tl.int64) * PAGE_SIZE + in_p
+    vs_dst = (pool_ptr + VS_OFF).to(tl.pointer_type(tl.float16)) + hk.to(tl.int64) * PAGE_SIZE + in_p
+    tl.store(k_dst, k_pack)
+    tl.store(v_dst, v_pack)
+    tl.store(ks_dst, ks16)
+    tl.store(vs_dst, vs16)
+
+    mm_base = (hk.to(tl.int64) * MAX_PAGES + pid) * D
+    tl.store(kmin_ptr + mm_base + dh, tl.minimum(tl.load(kmin_ptr + mm_base + dh).to(tl.float32), k_lo))
+    tl.store(kmin_ptr + mm_base + HALF_D + dh, tl.minimum(tl.load(kmin_ptr + mm_base + HALF_D + dh).to(tl.float32), k_hi))
+    tl.store(kmax_ptr + mm_base + dh, tl.maximum(tl.load(kmax_ptr + mm_base + dh).to(tl.float32), k_lo))
+    tl.store(kmax_ptr + mm_base + HALF_D + dh, tl.maximum(tl.load(kmax_ptr + mm_base + HALF_D + dh).to(tl.float32), k_hi))
+
+
+def kv_append_int4(k_new, v_new, pool_l, kmin_l, kmax_l, ctl, page_size, v_off, ks_off, vs_off):
+    """Append 1 rotated token (k_new, v_new: [1,Hk,1,D]) into flat INT4 tail slot 0 of `pool_l`."""
+    Hk, D = k_new.shape[1], k_new.shape[3]
+    max_pages = kmin_l.shape[1]
+    _kv_append_int4_kernel[(Hk,)](
+        k_new.contiguous(),
+        v_new.contiguous(),
+        pool_l,
+        kmin_l,
+        kmax_l,
+        ctl,
+        HK=Hk,
+        PAGE_SIZE=page_size,
+        D=D,
+        HALF_D=D // 2,
+        MAX_PAGES=max_pages,
+        V_OFF=v_off,
+        KS_OFF=ks_off,
+        VS_OFF=vs_off,
+        num_warps=2,
+    )
+
+
+@triton.jit
+def _paged_gqa_decode_int4_kernel(
+    q_ptr,
+    pool_ptr,
+    slots_ptr,
+    n_pages_ptr,
+    in_p_ptr,
+    out_ptr,
+    scale,
+    HK: tl.constexpr,
+    G: tl.constexpr,
+    PAGE_SIZE: tl.constexpr,
+    D: tl.constexpr,
+    HALF_D: tl.constexpr,
+    BLOCK_T: tl.constexpr,
+    PAGE_BYTES: tl.constexpr,
+    V_OFF: tl.constexpr,
+    KS_OFF: tl.constexpr,
+    VS_OFF: tl.constexpr,
+):
+    """FOSCAR Affine-Folded Paged INT4 GQA decode attention (0 zero-point subs inside inner loop!)."""
+    hk = tl.program_id(0)
+    g = tl.program_id(1)
+    hq = hk * G + g
+    dh = tl.arange(0, HALF_D)
+    q_lo = tl.load(q_ptr + hq * D + dh).to(tl.float32) * scale
+    q_hi = tl.load(q_ptr + hq * D + HALF_D + dh).to(tl.float32) * scale
+    # FOSCAR Affine Folding: fold zero-point offset (8) out of the inner K dot-product loop!
+    q_off_sum = 8.0 * (tl.sum(q_lo, axis=0) + tl.sum(q_hi, axis=0))
+
+    n_pages = tl.load(n_pages_ptr).to(tl.int32)
+    tail_len = tl.load(in_p_ptr).to(tl.int32) + 1
+
+    m_i = -1.0e9
+    l_i = 0.0
+    p_vs_sum = 0.0
+    acc_lo = tl.zeros([HALF_D], dtype=tl.float32)
+    acc_hi = tl.zeros([HALF_D], dtype=tl.float32)
+
+    HEAD_KV_STRIDE: tl.constexpr = PAGE_SIZE * HALF_D
+    HEAD_SC_STRIDE: tl.constexpr = PAGE_SIZE
+    SUB_BLOCKS: tl.constexpr = PAGE_SIZE // BLOCK_T
+
+    for pi in range(n_pages):
+        slot = tl.load(slots_ptr + pi).to(tl.int64)
+        valid_len = tl.where(pi == n_pages - 1, tail_len, PAGE_SIZE)
+        page_base = pool_ptr + slot * PAGE_BYTES
+        k_base = page_base + hk.to(tl.int64) * HEAD_KV_STRIDE
+        v_base = (page_base + V_OFF) + hk.to(tl.int64) * HEAD_KV_STRIDE
+        ks_base = (page_base + KS_OFF).to(tl.pointer_type(tl.float16)) + hk.to(tl.int64) * HEAD_SC_STRIDE
+        vs_base = (page_base + VS_OFF).to(tl.pointer_type(tl.float16)) + hk.to(tl.int64) * HEAD_SC_STRIDE
+        for sb in range(SUB_BLOCKS):
+            t0 = sb * BLOCK_T
+            offs_t = t0 + tl.arange(0, BLOCK_T)
+            tmask = offs_t < valid_len
+            kv_off = offs_t[:, None].to(tl.int64) * HALF_D + dh[None, :]
+            kb = tl.load(k_base + kv_off, mask=tmask[:, None], other=0)
+            ks = tl.load(ks_base + offs_t, mask=tmask, other=0.0).to(tl.float32)
+            k_lo = (kb & 0x0F).to(tl.float32)
+            k_hi = (kb >> 4).to(tl.float32)
+            qk = (tl.sum(k_lo * q_lo[None, :] + k_hi * q_hi[None, :], axis=1) - q_off_sum) * ks
+            qk = tl.where(tmask, qk, -1.0e9)
+            m_new = tl.maximum(m_i, tl.max(qk, axis=0))
+            alpha = tl.exp(m_i - m_new)
+            p = tl.where(tmask, tl.exp(qk - m_new), 0.0)
+            l_i = l_i * alpha + tl.sum(p, axis=0)
+
+            vb = tl.load(v_base + kv_off, mask=tmask[:, None], other=0)
+            vs = tl.load(vs_base + offs_t, mask=tmask, other=0.0).to(tl.float32)
+            p_vs = p * vs
+            p_vs_sum = p_vs_sum * alpha + tl.sum(p_vs, axis=0)
+            acc_lo = acc_lo * alpha + tl.sum(p_vs[:, None] * (vb & 0x0F).to(tl.float32), axis=0)
+            acc_hi = acc_hi * alpha + tl.sum(p_vs[:, None] * (vb >> 4).to(tl.float32), axis=0)
+            m_i = m_new
+
+    inv_l = 1.0 / tl.maximum(l_i, 1.0e-9)
+    # FOSCAR Affine Folding on V: subtract 8.0 * p_vs_sum ONCE outside the loop!
+    out_lo = (acc_lo - 8.0 * p_vs_sum) * inv_l
+    out_hi = (acc_hi - 8.0 * p_vs_sum) * inv_l
+    tl.store(out_ptr + hq * D + dh, out_lo)
+    tl.store(out_ptr + hq * D + HALF_D + dh, out_hi)
+
+
+def paged_gqa_decode_int4(q, pool_l, slots, n_pages_t, in_p_t, scale, hk, page_size, v_off, ks_off, vs_off, block_t=64):
+    """CUDA-graph-safe FOSCAR Affine-Folded Paged INT4 GQA decode attention."""
+    Hq, D = q.shape[1], q.shape[3]
+    G = Hq // hk
+    out = torch.empty((1, Hq, 1, D), dtype=q.dtype, device=q.device)
+    _paged_gqa_decode_int4_kernel[(hk, G)](
+        q.contiguous(),
+        pool_l,
+        slots,
+        n_pages_t,
+        in_p_t,
+        out,
+        float(scale),
+        HK=hk,
+        G=G,
+        PAGE_SIZE=page_size,
+        D=D,
+        HALF_D=D // 2,
+        BLOCK_T=min(block_t, page_size),
+        PAGE_BYTES=pool_l.shape[1],
+        V_OFF=v_off,
+        KS_OFF=ks_off,
+        VS_OFF=vs_off,
+        num_warps=4,
+    )
+    return out
+
+
+# ---------------------------------------------------------------------------------------------
 # Fused INT8 weight-only GEMV for 1-token decode (attention projections & lm_head).
 # Reads int8 weights directly from HBM (2x less memory traffic than BF16 F.linear).
 # ---------------------------------------------------------------------------------------------

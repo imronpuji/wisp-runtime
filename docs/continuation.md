@@ -421,3 +421,26 @@ Real-world testing with **OpenCode** (coding agent with 11–157 tool definition
 ### 9.6 Live OpenCode + `Qwen3-Coder-30B-A3B-Instruct` Verification
 - Verified drop-in compatibility with **`Qwen/Qwen3-Coder-30B-A3B-Instruct`** (identical 48L / 128E / top-8 MoE architecture, 256K native context) on 8 GB VRAM with both **XML `<function=...><parameter=...>`** and **JSON `<tool_call>`** streaming parsers in `scripts/serve_openai.py`.
 - End-to-end live OpenCode agentic workflow (folder listing, file reads, multi-turn 32K–80K context): **`0.15s – 0.50s` `/dev/shm` snapshot restore**, **`6.5s` for 25K new tokens (`3,863 tok/s`)**, and clean `bash` / `glob` / `read` tool execution.
+
+
+---
+
+## 10. SAW-INT4 (`arXiv:2604.19157`) + FOSCAR Affine Folding (`arXiv:2611.09722`) + Kascade (`2025`)
+
+To cut offloaded KV host RAM and GPU KV footprint by another **2×** (enabling 256K–512K contexts in half the memory on **8 GB VRAM**), we implemented three 2025–2026 KV-compression breakthroughs in `wisp/kernels.py` and `wisp/kv_paged.py`:
+
+1. **SAW-INT4 (*arXiv:2604.19157*, Apr 2026):** Orthogonal Hadamard rotation (`H_128`, $H^T = H, H^2 = I$) suppresses channel outliers prior to symmetric per-token split-half INT4 packing (`33,792` vs `66,560` bytes/page — **1.97× smaller**).
+2. **FOSCAR Affine Folding (*arXiv:2611.09722*, Nov 2026):** New CUDA-graph-safe Triton kernels `_kv_append_int4_kernel` and `_paged_gqa_decode_int4_kernel` fold the INT4 zero-point offset (`8`) completely out of the inner K and V loops (`q_off_sum` precomputed once before the page loop; `8 * p_vs_sum` subtracted once after).
+3. **Kascade (*Microsoft Research, 2025*):** Cross-layer anchor index reuse (`kascade_stride=4`) computes Quest top-K BMM scores on 12 anchor layers and reuses them across adjacent layers (4× fewer rescore BMMs).
+
+### Head-to-Head Benchmark (`Qwen3-Coder-30B-A3B-Instruct`, 4-bit Experts, **8 GB VRAM**)
+
+| Config | Context | Host KV RAM | GPU KV VRAM | Expert Slots | Decode Speed | Peak VRAM | Recall |
+|---|---:|---:|---:|---:|---:|---:|---|
+| **INT8 KV (baseline)** | 128K | `6.09 GiB` | `0.47 GiB` | `2,025` | `23.04 tok/s` | `6.67 GiB` | — |
+| **SAW-INT4 + FOSCAR** | 128K | **`3.09 GiB`** (**1.97×**) | **`0.33 GiB`** | **`2,085`** (+60) | `21.22 tok/s` | `6.68 GiB` | **NIAH PASS (`739412`)** ✅ |
+| **SAW-INT4 + FOSCAR + Kascade** | 128K | **`3.09 GiB`** | **`0.33 GiB`** | **`2,085`** | `21.38 tok/s` | `6.69 GiB` | ✅ |
+| **SAW-INT4 + Kascade** | **256K** | **`6.19 GiB`** (vs `12.2 GiB`) | **`0.52 GiB`** | **`2,005`** | **`22.03 tok/s`** | **`6.70 GiB`** | ✅ |
+
+- Synthetic outlier stress test (`12×` channel outliers): `cos = 0.9795` vs exact BF16 attention; real `Qwen3-Coder` Needle-in-a-Haystack (`739412`): **PASS**.
+- Wired into `scripts/serve_openai.py` (`--kv-bits 4 --kascade-stride 4` default ON).

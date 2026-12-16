@@ -70,3 +70,36 @@ def test_quest_needle_recall_from_long_history():
     m_before = kv.stats["kv_misses"]
     kv.decode_attn(0, q, k_new, v_new, n_pages * P + 1, D**-0.5)
     assert kv.stats["kv_misses"] == m_before, "expected 100% KV cache hits on repeated query!"
+
+
+
+def test_saw_int4_foscar_needle_retrieval():
+    """SAW-INT4 (Hadamard BDR) + FOSCAR Affine-Folded INT4 paged decode retrieves evicted needle at ~2x smaller KV."""
+    torch.manual_seed(7)
+    L, Hk, Hq, D, P = 2, 2, 8, 64, 32
+    kv4 = SparsePagedKV(
+        L, Hk, D, max_tokens=512, page_size=P, gpu_pages=8, top_k_pages=2, sink_pages=1, recent_pages=2,
+        device="cpu", pin=False, kv_bits=4, kascade_stride=2,
+    )
+    kv8 = SparsePagedKV(
+        L, Hk, D, max_tokens=512, page_size=P, gpu_pages=8, top_k_pages=2, sink_pages=1, recent_pages=2,
+        device="cpu", pin=False, kv_bits=8,
+    )
+    assert kv4.page_bytes < kv8.page_bytes * 0.55
+
+    n_pages = 10
+    k_bg = torch.randn(1, Hk, n_pages * P, D, dtype=torch.bfloat16) * 0.1
+    v_bg = torch.randn(1, Hk, n_pages * P, D, dtype=torch.bfloat16) * 0.1
+    needle_pos = 5 * P + 7
+    needle_k = torch.ones(Hk, D, dtype=torch.bfloat16) * 3.0
+    needle_v = torch.linspace(-1.0, 1.0, D, dtype=torch.bfloat16).unsqueeze(0).expand(Hk, D).clone()
+    k_bg[0, :, needle_pos, :] = needle_k
+    v_bg[0, :, needle_pos, :] = needle_v
+
+    kv4.write_chunk(0, k_bg, v_bg, start_pos=0)
+    q = torch.ones(1, Hq, 1, D, dtype=torch.bfloat16) * 3.0
+    k_new = torch.zeros(1, Hk, 1, D, dtype=torch.bfloat16)
+    v_new = torch.zeros(1, Hk, 1, D, dtype=torch.bfloat16)
+    out = kv4.decode_attn(0, q, k_new, v_new, n_pages * P, D**-0.5)
+    cos = torch.nn.functional.cosine_similarity(out[0, 0, 0].float(), needle_v[0].float(), dim=0).item()
+    assert cos > 0.98, f"SAW-INT4 needle retrieval cos={cos}"
