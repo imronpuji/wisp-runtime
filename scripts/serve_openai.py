@@ -240,7 +240,8 @@ def _apply_prefix_sink(dec, kv, prefix_tokens, is_aux):
     if is_aux:
         return
     base_sink = 2
-    need = max(base_sink, (int(prefix_tokens) + kv.P - 1) // kv.P)
+    # Cap pinned sink pages to 32 (2,048 tokens) so Quest handles the rest without slowing decode
+    need = min(32, max(base_sink, (int(prefix_tokens) + kv.P - 1) // kv.P))
     kv.set_pyramid_budgets(sink_pin=need, base_sink=base_sink)
     if kv.sink_pages > base_sink:
         avg_s = sum(kv.layer_sink) / len(kv.layer_sink)
@@ -662,7 +663,7 @@ def main():
         getattr(cfg, "head_dim", cfg.hidden_size // cfg.num_attention_heads),
         max_tokens=a.max_ctx,
         page_size=64,
-        gpu_pages=256,
+        gpu_pages=128,
         top_k_pages=48,
         sink_pages=2,
         recent_pages=8,
