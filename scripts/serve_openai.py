@@ -1,0 +1,418 @@
+"""OpenAI-compatible API server for WiSP Runtime (works with OpenCode, Cline, Continue, OpenWebUI, curl).
+
+Supports:
+  - GET  /v1/models
+  - POST /v1/chat/completions  (stream=True SSE & stream=False, Qwen3 tool calling, prefix KV cache reuse)
+  - 128K context on 8 GB VRAM via CUDA-graphed SparsePagedDecoder + INT8 non-experts + Clock-3 + Prefetch + CAM-Hybrid
+
+Usage:
+  WISP_MODEL=/content/data/Qwen3-30B-A3B WISP_STORES=/content/data/stores WISP_COMPILE=0 \
+    python scripts/serve_openai.py --bits 4 --vram-gb 8 --max-ctx 131072 --port 8001
+"""
+
+import argparse
+import json
+import os
+import queue
+import re
+import sys
+import threading
+import time
+import traceback
+import uuid
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+os.environ.setdefault("WISP_FUSED", "2")
+
+import torch
+import uvicorn
+from fastapi import FastAPI, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse, StreamingResponse
+
+from wisp import runner
+from wisp.int8_linear import quantize_nonexperts_int8
+from wisp.kv_paged import SparsePagedDecoder, SparsePagedKV
+from wisp.model import configure, nbytes_of
+
+app = FastAPI(title="WiSP Runtime OpenAI API")
+app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
+
+LOCK = threading.Lock()
+STATE = {
+    "dec": None,
+    "kv": None,
+    "rt": None,
+    "tok": None,
+    "stop": set(),
+    "model_id": "wisp-qwen3-30b-a3b",
+    "max_ctx": 131072,
+    "cached_ids": [],
+}
+
+TOOL_CALL_RE = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.DOTALL)
+
+
+def sample(logits, temp, top_p=0.95, top_k=40):
+    if temp <= 0:
+        return logits.argmax(-1)
+    p = torch.softmax(logits.float() / temp, -1)
+    top, idx = p.topk(min(top_k, p.shape[-1]), -1)
+    return idx.gather(-1, torch.multinomial(top / top.sum(-1, keepdim=True), 1)).squeeze(-1)
+
+
+def normalize_messages(messages):
+    """Normalize OpenAI-format messages (including content arrays & tool_calls) for Qwen3 chat template."""
+    out = []
+    for m in messages:
+        role = m.get("role", "user")
+        content = m.get("content", "")
+        if isinstance(content, list):
+            parts = []
+            for p in content:
+                if isinstance(p, dict) and p.get("type") == "text":
+                    parts.append(p.get("text", ""))
+                elif isinstance(p, str):
+                    parts.append(p)
+            content = "\n".join(parts)
+        elif content is None:
+            content = ""
+        nm = {"role": role, "content": content}
+        if role == "assistant" and m.get("tool_calls"):
+            tcs = []
+            for tc in m["tool_calls"]:
+                fn = tc.get("function", {})
+                args = fn.get("arguments", "{}")
+                if isinstance(args, str):
+                    try:
+                        args = json.loads(args)
+                    except Exception:
+                        args = {}
+                tcs.append({"type": "function", "function": {"name": fn.get("name", ""), "arguments": args}})
+            nm["tool_calls"] = tcs
+        if role == "tool" and m.get("name"):
+            nm["name"] = m["name"]
+        out.append(nm)
+    return out
+
+
+def parse_tool_calls(text: str):
+    """Extract Qwen3 <tool_call>{...}</tool_call> blocks into OpenAI tool_calls list + clean remaining text."""
+    calls = []
+    for m in TOOL_CALL_RE.finditer(text):
+        try:
+            obj = json.loads(m.group(1))
+            name = obj.get("name", "")
+            args = obj.get("arguments", {})
+            if not isinstance(args, str):
+                args = json.dumps(args, ensure_ascii=False)
+            calls.append(
+                {
+                    "id": f"call_{uuid.uuid4().hex[:12]}",
+                    "type": "function",
+                    "function": {"name": name, "arguments": args},
+                }
+            )
+        except Exception:
+            continue
+    clean = TOOL_CALL_RE.sub("", text).strip() if calls else text
+    return clean, calls
+
+
+def build_prompt_ids(messages, tools, max_new):
+    tok = STATE["tok"]
+    norm = normalize_messages(messages)
+    kw = dict(tokenize=False, add_generation_prompt=True, enable_thinking=False)
+    if tools:
+        kw["tools"] = tools
+    try:
+        text = tok.apply_chat_template(norm, **kw)
+    except Exception:
+        kw.pop("tools", None)
+        text = tok.apply_chat_template(norm, **kw)
+    ids = tok(text).input_ids[-(STATE["max_ctx"] - max_new - 16) :]
+    return ids
+
+
+@app.get("/v1/models")
+def list_models():
+    return {
+        "object": "list",
+        "data": [
+            {
+                "id": STATE["model_id"],
+                "object": "model",
+                "created": int(time.time()),
+                "owned_by": "wisp-runtime",
+                "context_window": STATE["max_ctx"],
+            }
+        ],
+    }
+
+
+@app.get("/health")
+def health():
+    return {"status": "ok", "model": STATE["model_id"], "max_ctx": STATE["max_ctx"], "kv_pos": STATE["kv"].pos}
+
+
+@app.post("/v1/chat/completions")
+async def chat_completions(request: Request):
+    body = await request.json()
+    messages = body.get("messages", [])
+    tools = body.get("tools")
+    stream = bool(body.get("stream", False))
+    max_new = int(body.get("max_tokens") or body.get("max_completion_tokens") or 1024)
+    max_new = max(1, min(max_new, 4096))
+    temp = float(body.get("temperature", 0.2))
+    req_id = f"chatcmpl-{uuid.uuid4().hex[:16]}"
+    created = int(time.time())
+    model_id = body.get("model") or STATE["model_id"]
+
+    if not stream:
+        with LOCK:
+            dec, kv, tok, stop = STATE["dec"], STATE["kv"], STATE["tok"], STATE["stop"]
+            ids = build_prompt_ids(messages, tools, max_new)
+            cached = STATE["cached_ids"]
+            reuse = 0
+            while reuse < min(len(ids), len(cached)) and ids[reuse] == cached[reuse]:
+                reuse += 1
+            reuse = min(reuse, len(ids) - 1)
+            if reuse == 0 and kv.pos > 0:
+                kv.clear()
+            with torch.no_grad():
+                logits = dec.prefill(torch.tensor(ids[reuse:], dtype=torch.long), start=reuse, chunk=512)
+                nxt = sample(logits, temp)
+                out_ids = []
+                for step in range(max_new):
+                    tid = nxt.item()
+                    if tid in stop:
+                        break
+                    out_ids.append(tid)
+                    if step < max_new - 1:
+                        nxt = sample(dec.next(nxt), temp)
+                torch.cuda.synchronize()
+            STATE["cached_ids"] = ids + out_ids
+            raw = tok.decode(out_ids, skip_special_tokens=True)
+            clean, tcs = parse_tool_calls(raw)
+            msg = {"role": "assistant", "content": clean if clean else None}
+            if tcs:
+                msg["tool_calls"] = tcs
+            return JSONResponse(
+                {
+                    "id": req_id,
+                    "object": "chat.completion",
+                    "created": created,
+                    "model": model_id,
+                    "choices": [
+                        {
+                            "index": 0,
+                            "message": msg,
+                            "finish_reason": "tool_calls" if tcs else "stop",
+                        }
+                    ],
+                    "usage": {
+                        "prompt_tokens": len(ids),
+                        "completion_tokens": len(out_ids),
+                        "total_tokens": len(ids) + len(out_ids),
+                    },
+                }
+            )
+
+    # ---- Streaming SSE path ----
+    q: queue.Queue = queue.Queue()
+
+    def worker():
+        try:
+            with LOCK:
+                dec, kv, tok, stop = STATE["dec"], STATE["kv"], STATE["tok"], STATE["stop"]
+                ids = build_prompt_ids(messages, tools, max_new)
+                cached = STATE["cached_ids"]
+                reuse = 0
+                while reuse < min(len(ids), len(cached)) and ids[reuse] == cached[reuse]:
+                    reuse += 1
+                reuse = min(reuse, len(ids) - 1)
+                if reuse == 0 and kv.pos > 0:
+                    kv.clear()
+                t_pre = time.perf_counter()
+                with torch.no_grad():
+                    logits = dec.prefill(torch.tensor(ids[reuse:], dtype=torch.long), start=reuse, chunk=512)
+                    nxt = sample(logits, temp)
+                    torch.cuda.synchronize()
+                    t0 = time.perf_counter()
+                    # Initial role chunk
+                    q.put(
+                        {
+                            "id": req_id,
+                            "object": "chat.completion.chunk",
+                            "created": created,
+                            "model": model_id,
+                            "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": None}],
+                        }
+                    )
+                    out_ids = []
+                    shown = ""
+                    buffering_tool = False
+                    for step in range(max_new):
+                        tid = nxt.item()
+                        if tid in stop:
+                            break
+                        out_ids.append(tid)
+                        s = tok.decode(out_ids, skip_special_tokens=True)
+                        if step < max_new - 1:
+                            nxt = sample(dec.next(nxt), temp)
+                        if "<tool_call>" in s:
+                            buffering_tool = True
+                            continue
+                        if not buffering_tool and not s.endswith("\ufffd"):
+                            # Hold back partial "<tool_call>" prefix if present at the tail
+                            safe_end = len(s)
+                            for k in range(1, min(11, len(s)) + 1):
+                                if "<tool_call>".startswith(s[-k:]):
+                                    safe_end = len(s) - k
+                                    break
+                            if safe_end > len(shown):
+                                delta = s[len(shown) : safe_end]
+                                shown = s[:safe_end]
+                                q.put(
+                                    {
+                                        "id": req_id,
+                                        "object": "chat.completion.chunk",
+                                        "created": created,
+                                        "model": model_id,
+                                        "choices": [{"index": 0, "delta": {"content": delta}, "finish_reason": None}],
+                                    }
+                                )
+                    torch.cuda.synchronize()
+                dt = max(time.perf_counter() - t0, 1e-6)
+                STATE["cached_ids"] = ids + out_ids
+                raw = tok.decode(out_ids, skip_special_tokens=True)
+                clean, tcs = parse_tool_calls(raw)
+                if not buffering_tool and len(raw) > len(shown):
+                    q.put(
+                        {
+                            "id": req_id,
+                            "object": "chat.completion.chunk",
+                            "created": created,
+                            "model": model_id,
+                            "choices": [{"index": 0, "delta": {"content": raw[len(shown) :]}, "finish_reason": None}],
+                        }
+                    )
+                if tcs:
+                    for idx, tc in enumerate(tcs):
+                        q.put(
+                            {
+                                "id": req_id,
+                                "object": "chat.completion.chunk",
+                                "created": created,
+                                "model": model_id,
+                                "choices": [
+                                    {
+                                        "index": 0,
+                                        "delta": {"tool_calls": [{"index": idx, **tc}]},
+                                        "finish_reason": None,
+                                    }
+                                ],
+                            }
+                        )
+                q.put(
+                    {
+                        "id": req_id,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": model_id,
+                        "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls" if tcs else "stop"}],
+                        "usage": {
+                            "prompt_tokens": len(ids),
+                            "completion_tokens": len(out_ids),
+                            "total_tokens": len(ids) + len(out_ids),
+                        },
+                    }
+                )
+                print(
+                    f"[openai] {len(out_ids)} tok @ {len(out_ids)/dt:.1f} tok/s | "
+                    f"prefill {len(ids)-reuse} new ({reuse} reused) {t0-t_pre:.1f}s | tools={len(tcs)}",
+                    flush=True,
+                )
+        except Exception as e:
+            traceback.print_exc()
+            q.put({"error": {"message": f"{type(e).__name__}: {str(e)[:200]}"}})
+        finally:
+            q.put(None)
+
+    threading.Thread(target=worker, daemon=True).start()
+
+    def gen():
+        while True:
+            ev = q.get()
+            if ev is None:
+                yield "data: [DONE]\n\n"
+                break
+            yield f"data: {json.dumps(ev)}\n\n"
+
+    return StreamingResponse(
+        gen(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--model-dir", default=os.environ.get("WISP_MODEL", "/content/data/Qwen3-30B-A3B"))
+    ap.add_argument("--bits", type=int, default=4)
+    ap.add_argument("--vram-gb", type=float, default=8.0)
+    ap.add_argument("--max-ctx", type=int, default=131072)
+    ap.add_argument("--rescore-every", type=int, default=8)
+    ap.add_argument("--port", type=int, default=8001)
+    ap.add_argument("--model-id", default="wisp-qwen3-30b-a3b")
+    a = ap.parse_args()
+
+    model, cfg, rt, tok = runner.setup(a.model_dir, a.bits, cpu_threads=12)
+    quantize_nonexperts_int8(model)
+    nonexp = nbytes_of(model)
+    kv = SparsePagedKV(
+        cfg.num_hidden_layers,
+        cfg.num_key_value_heads,
+        getattr(cfg, "head_dim", cfg.hidden_size // cfg.num_attention_heads),
+        max_tokens=a.max_ctx,
+        page_size=64,
+        gpu_pages=96,
+        top_k_pages=48,
+        sink_pages=2,
+        recent_pages=8,
+        device="cuda",
+        pin=True,
+    )
+    GIB = 2**30
+    free_exp = a.vram_gb * GIB - nonexp - kv.gpu_bytes - 1.35 * GIB
+    slots = max(0, min(int(free_exp // rt.store.nbytes), rt.store.L * rt.store.E))
+    print(
+        f"[openai] vram={a.vram_gb}GB | bits={a.bits} | max_ctx={a.max_ctx:,} | "
+        f"kv_gpu={kv.gpu_bytes/GIB:.2f}GiB | expert_slots={slots}",
+        flush=True,
+    )
+    configure(rt, slots, "clock", "transfer", prefetch=True, vram_cap_gb=a.vram_gb)
+    dec = SparsePagedDecoder(
+        model, rt, kv, use_graph=True, rescore_every=a.rescore_every, miss_skip_thresh=0.10, sub_ratio=0.65
+    )
+    # Warm Triton kernels + capture CUDA graphs once on startup
+    dummy = torch.tensor([1, 2, 3, 4], dtype=torch.long)
+    nxt = dec.prefill(dummy, start=0).argmax(-1)
+    nxt = dec.next(nxt).argmax(-1)
+    dec.next(nxt)
+    kv.clear()
+    torch.cuda.synchronize()
+
+    STATE["dec"] = dec
+    STATE["kv"] = kv
+    STATE["rt"] = rt
+    STATE["tok"] = tok
+    STATE["stop"] = {tok.convert_tokens_to_ids("<|im_end|>"), tok.eos_token_id}
+    STATE["model_id"] = a.model_id
+    STATE["max_ctx"] = a.max_ctx
+    print(f"[openai] OpenAI API ready on http://127.0.0.1:{a.port}/v1", flush=True)
+    uvicorn.run(app, host="127.0.0.1", port=a.port, log_level="warning")
+
+
+if __name__ == "__main__":
+    main()
