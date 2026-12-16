@@ -240,7 +240,8 @@ def _apply_prefix_sink(dec, kv, prefix_tokens, is_aux):
         return
     base_sink = 2
     need = max(base_sink, (int(prefix_tokens) + kv.P - 1) // kv.P)
-    max_sink = kv.gpu_pages - kv.top_k_pages - kv.recent_pages - 2
+    cap = min(kv.gpu_pages - 1, kv.max_active - 1)
+    max_sink = max(base_sink, cap - kv.top_k_pages - kv.recent_pages)
     kv.sink_pages = min(need, max_sink)
     if kv.sink_pages > base_sink:
         print(f"[openai] PIN system+tools: {prefix_tokens:,} tok -> sink_pages={kv.sink_pages}", flush=True)

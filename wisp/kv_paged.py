@@ -10,6 +10,7 @@ Flat 1-DMA page layout (one contiguous uint8 row per page):
   [ K_i8: Hk*P*D | V_i8: Hk*P*D | Ks_f16: Hk*P*2 | Vs_f16: Hk*P*2 ]
 """
 
+import os
 from collections import OrderedDict
 
 import torch
@@ -19,10 +20,14 @@ from .kernels import kv_append_int8, paged_gqa_decode_int8, rope_decode
 
 
 def quant_kv_int8(t: torch.Tensor):
-    """Symmetric per-token, per-head INT8 quantization: [..., D] -> (int8 [..., D], fp16 [...])."""
-    f = t.float()
-    s = (f.abs().amax(dim=-1).clamp_min(1e-5) / 127.0).to(torch.float16)
-    q = (f / s.float().unsqueeze(-1)).round().clamp(-127, 127).to(torch.int8)
+    """Symmetric per-token, per-head INT8 quantization: [..., D] -> (int8 [..., D], fp16 [...]).
+
+    Runs in the input dtype (bf16/fp16) instead of upcasting 100M+ prefill activations to fp32:
+    halves memory traffic while keeping the exact same INT8 grid (scale in fp16).
+    """
+    s = (t.abs().amax(dim=-1).clamp_min(1e-5) * (1.0 / 127.0)).to(torch.float16)
+    inv = (1.0 / s.to(t.dtype)).unsqueeze(-1)
+    q = (t * inv).round_().clamp_(-127, 127).to(torch.int8)
     return q, s
 
 
@@ -42,9 +47,11 @@ class SparsePagedKV:
         recent_pages: int = 4,
         device: str = "cuda",
         pin: bool = True,
+        max_active_pages: int | None = None,
     ):
         assert max_tokens % page_size == 0
-        self.max_active = top_k_pages + sink_pages + recent_pages + 1  # +1 for active tail slot 0
+        base_active = top_k_pages + sink_pages + recent_pages + 1  # +1 for active tail slot 0
+        self.max_active = max(base_active, int(max_active_pages or 0))
         assert gpu_pages >= self.max_active + 1, "gpu_pages too small for active set"
         self.L, self.Hk, self.D = n_layers, n_kv_heads, head_dim
         self.max_tokens = max_tokens
@@ -219,6 +226,8 @@ class SparsePagedKV:
 
     def update_active_table(self, l: int, hist_slots: list[int]):
         """Update static GPU active_slots[l] and active_n[l] (always ending with tail slot 0)."""
+        if len(hist_slots) >= self.max_active:
+            hist_slots = hist_slots[: self.max_active - 1]
         all_slots = hist_slots + [0]
         n = len(all_slots)
         self.active_hist_slots[l] = hist_slots
@@ -522,7 +531,7 @@ class SparsePagedDecoder:
             ks_list, vs_list = [], []
             if hs:
                 # Vectorized bulk gather + dequant of all selected Quest pages in 1 GPU op!
-                idx_t = torch.tensor(hs, dtype=torch.long, device=self.dev)
+                idx_t = torch.as_tensor(hs, dtype=torch.long, device=self.dev)
                 pgs = self.kv.gpu_pool[i].index_select(0, idx_t)
                 M = len(hs)
                 kq = pgs[:, : self.kv.v_off].view(torch.int8).view(M, Hk, P, D).to(self.dt)
@@ -540,15 +549,29 @@ class SparsePagedDecoder:
                 vs_list.append(
                     self.kv._v_view(pg0)[:, :rem].to(self.dt) * self.kv._vs_view(pg0)[:, :rem].to(self.dt).unsqueeze(-1)
                 )
-            ks_list.append(k[0])
-            vs_list.append(v[0])
-            k_all = torch.cat(ks_list, dim=1).unsqueeze(0)
-            v_all = torch.cat(vs_list, dim=1).unsqueeze(0)
-            Lk = k_all.shape[2]
-            past_len = Lk - T
-            mask = torch.ones((T, Lk), dtype=torch.bool, device=self.dev)
-            mask[:, past_len:] = torch.tril(torch.ones((T, T), dtype=torch.bool, device=self.dev))
-            o = F.scaled_dot_product_attention(q, k_all, v_all, attn_mask=mask, scale=scale, enable_gqa=True)
+            if not ks_list:
+                # No cached past tokens: pure causal self-attention.
+                o = F.scaled_dot_product_attention(q, k, v, is_causal=True, scale=scale, enable_gqa=True)
+            else:
+                # Split past (full, no mask) + current chunk (causal) into two FlashAttention calls,
+                # then combine with exact online-softmax logsumexp weights.
+                # Avoids PyTorch SDPA's arbitrary bool-mask fallback (math/cuDNN ~3.3ms vs 1.38ms!).
+                G = Hq // Hk
+                qc = q.contiguous()
+                kp_c = torch.cat(ks_list, dim=1).unsqueeze(0)
+                vp_c = torch.cat(vs_list, dim=1).unsqueeze(0)
+                # Flash kernel requires equal Q/K head counts -> expand GQA KV heads (cheap contiguous copy).
+                kp_e = kp_c.repeat_interleave(G, dim=1) if G > 1 else kp_c
+                vp_e = vp_c.repeat_interleave(G, dim=1) if G > 1 else vp_c
+                kse = k.repeat_interleave(G, dim=1) if G > 1 else k
+                vse = v.repeat_interleave(G, dim=1) if G > 1 else v
+                _flash = torch.ops.aten._scaled_dot_product_flash_attention
+                op_, lse_p, *_ = _flash(qc, kp_e, vp_e, 0.0, False, False, scale=scale)
+                os_, lse_s, *_ = _flash(qc, kse, vse, 0.0, True, False, scale=scale)
+                Mx = torch.maximum(lse_p, lse_s)
+                wa = torch.exp(lse_p - Mx).unsqueeze(-1)
+                wb = torch.exp(lse_s - Mx).unsqueeze(-1)
+                o = ((op_.float() * wa + os_.float() * wb) / (wa + wb)).to(q.dtype)
             o = o.transpose(1, 2).reshape(1, T, Hq * D)
         if qkvo is not None:
             return h + F.linear(o, wo, bo)
@@ -608,8 +631,12 @@ class SparsePagedDecoder:
         flat_tok_base = torch.arange(N, dtype=torch.int64, device=self.dev if gpu_hx else "cpu").repeat_interleave(k)
         exp_batch = 4 if gpu_hx else (8 if can_hold_layer else max(1, min(8, cache.nslots // 2)))
         tok_subbatch = 8192
+        _prof = os.environ.get("WISP_PROF_PHASES") == "1"
+        _evs = [] if _prof else None
 
         for i, L in enumerate(self.layers):
+            if _prof:
+                _ea = torch.cuda.Event(enable_timing=True); _ea.record()
             at, blk = L.self_attn, L.mlp
             # Dequantize layer i's INT8 attention weights ONCE across all chunks (~18 MiB temp)
             qkvo = (
@@ -644,6 +671,8 @@ class SparsePagedDecoder:
             if not gpu_hx and self.cuda:
                 torch.cuda.synchronize()
 
+            if _prof:
+                _eb = torch.cuda.Event(enable_timing=True); _eb.record(); _evs.append(("attn_router", _ea, _eb))
             # ---- Phase B: Expert-First Grouped MoE (1x PCIe + 1x dequant per expert!) ----
             flat_e = sel_all.reshape(-1)
             order = torch.argsort(flat_e)
@@ -713,6 +742,13 @@ class SparsePagedDecoder:
                     slots = cache.ensure([base + e for e in eb])
                     _run_expert_batch(eb, slots)
 
+            if _prof:
+                _ec = torch.cuda.Event(enable_timing=True); _ec.record(); _evs.append(("moe", _eb, _ec))
+        if _prof:
+            torch.cuda.synchronize()
+            _ta = sum(a.elapsed_time(b) for n, a, b in _evs if n == "attn_router") / 1000
+            _tb = sum(a.elapsed_time(b) for n, a, b in _evs if n == "moe") / 1000
+            print(f"[wisp-prof] N={N} attn_router={_ta:.2f}s moe={_tb:.2f}s total={_ta+_tb:.2f}s", flush=True)
         last_h = H_buf[-1:].unsqueeze(0) if gpu_hx else H_buf[-1:].to(self.dev).unsqueeze(0)
         logits = self.model.lm_head(self.model.model.norm(last_h)).view(1, -1)
         self.kv.pos = start + N
