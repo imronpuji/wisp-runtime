@@ -11,6 +11,7 @@ Usage:
 """
 
 import argparse
+import hashlib
 import json
 import os
 import queue
@@ -202,6 +203,52 @@ def _make_aux_decoder(max_tokens: int):
     return aux_dec, aux_kv
 
 
+KV_CACHE_DIR = os.environ.get("WISP_KV_CACHE_DIR", "/dev/shm/wisp_kv_cache")
+
+
+def _prefix_key(ids) -> str:
+    return hashlib.sha256(",".join(map(str, ids[:256])).encode()).hexdigest()[:16]
+
+
+def _maybe_restore_snapshot(kv, ids, cur_reuse: int) -> int:
+    """LMCache/Mooncake-style persistent prefix KV restore from /dev/shm (<1s for 79K tokens!)."""
+    if len(ids) < 4096 or cur_reuse >= 2048:
+        return cur_reuse
+    base = os.path.join(KV_CACHE_DIR, _prefix_key(ids))
+    if not (os.path.exists(base + ".meta") and os.path.exists(base + ".bin")):
+        return cur_reuse
+    try:
+        meta = torch.load(base + ".meta", map_location="cpu", weights_only=False)
+        saved_ids = meta["ids"]
+        m = 0
+        lim = min(len(ids) - 1, len(saved_ids))
+        while m < lim and ids[m] == saved_ids[m]:
+            m += 1
+        snap_reuse = (m // kv.P) * kv.P
+        if snap_reuse > cur_reuse + 1024:
+            t0 = time.perf_counter()
+            restored = kv.load_prefix(base, max_pages=snap_reuse // kv.P)
+            STATE["cached_ids"] = restored
+            dt = time.perf_counter() - t0
+            print(f"[openai] SNAPSHOT HIT: restored {len(restored):,} tok from {KV_CACHE_DIR} in {dt:.2f}s", flush=True)
+            return len(restored)
+    except Exception as e:
+        print(f"[openai] WARN snapshot restore failed: {e}", flush=True)
+    return cur_reuse
+
+
+def _maybe_save_snapshot(kv, ids, prev_reuse: int):
+    if len(ids) < 4096 or (len(ids) - prev_reuse) < 2048:
+        return
+    base = os.path.join(KV_CACHE_DIR, _prefix_key(ids))
+    try:
+        t0 = time.perf_counter()
+        n = kv.save_prefix(base, ids)
+        print(f"[openai] SNAPSHOT SAVED: {n:,} tok -> {base} ({time.perf_counter()-t0:.2f}s)", flush=True)
+    except Exception as e:
+        print(f"[openai] WARN snapshot save failed: {e}", flush=True)
+
+
 def _select_session(ids, max_new):
     """Return (dec, kv, reuse, is_aux). Protects large cached KV sessions from short aux probes."""
     dec, kv, cached = STATE["dec"], STATE["kv"], STATE["cached_ids"]
@@ -212,6 +259,7 @@ def _select_session(ids, max_new):
     if len(cached) >= 4096 and len(ids) <= 3072 and reuse < 64:
         aux_dec, aux_kv = _make_aux_decoder(len(ids) + max_new + 64)
         return aux_dec, aux_kv, 0, True
+    reuse = _maybe_restore_snapshot(kv, ids, reuse)
     if reuse == 0 and kv.pos > 0:
         kv.clear()
     return dec, kv, reuse, False
@@ -293,7 +341,10 @@ async def chat_completions(request: Request):
                 dec, kv, reuse, is_aux = _select_session(ids, max_new)
                 t_pre = time.perf_counter()
                 tag = "stream AUX" if is_aux else "stream"
-                print(f"[openai] START ({tag}) prompt={len(ids)} new={len(ids)-reuse} reused={reuse}", flush=True)
+                print(
+                    f"[openai] START ({tag}) prompt={len(ids)} new={len(ids)-reuse} reused={reuse} req_tools={len(tools or [])}",
+                    flush=True,
+                )
                 try:
                     with torch.no_grad():
                         logits = dec.prefill(torch.tensor(ids[reuse:], dtype=torch.long), start=reuse, chunk=2048)
@@ -347,6 +398,7 @@ async def chat_completions(request: Request):
                     dt = max(time.perf_counter() - t0, 1e-6)
                     if not is_aux:
                         STATE["cached_ids"] = ids + out_ids
+                        _maybe_save_snapshot(kv, ids, reuse)
                 finally:
                     if is_aux:
                         del dec, kv

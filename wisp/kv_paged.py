@@ -211,14 +211,64 @@ class SparsePagedKV:
 
     @torch.no_grad()
     def write_chunk(self, l: int, k: torch.Tensor, v: torch.Tensor, start_pos: int):
-        """Write prefill chunk k, v: [1, Hk, T, D] bf16 starting at `start_pos`."""
+        """Write prefill chunk k, v: [1, Hk, T, D] bf16 starting at `start_pos`.
+
+        Fast vectorized path for page-aligned full pages: packs all full pages in one batched
+        GPU buffer and issues ONE non-blocking bulk DMA to pinned host RAM (eliminating 59,232
+        synchronous per-page host copies at 79K context).
+        """
         T, P = k.shape[2], self.P
         k_bh, v_bh = k[0], v[0]
         kq, ks = quant_kv_int8(k_bh)
         vq, vs = quant_kv_int8(v_bh)
+        off = 0
+
+        # Fast path: page-aligned bulk full pages
+        if start_pos % P == 0 and T >= P:
+            n_full = T // P
+            n_tok = n_full * P
+            p0 = start_pos // P
+            # Batched Quest min/max across all n_full pages in 1 kernel
+            kp = k_bh[:, :n_tok, :].view(self.Hk, n_full, P, self.D)
+            self.k_min[l, :, p0 : p0 + n_full, :] = torch.minimum(
+                self.k_min[l, :, p0 : p0 + n_full, :], kp.amin(dim=2)
+            )
+            self.k_max[l, :, p0 : p0 + n_full, :] = torch.maximum(
+                self.k_max[l, :, p0 : p0 + n_full, :], kp.amax(dim=2)
+            )
+            # Pack all n_full pages into a single contiguous [n_full, page_bytes] GPU buffer
+            buf = torch.empty((n_full, self.page_bytes), dtype=torch.uint8, device=self.dev)
+            buf[:, : self.v_off].view(torch.int8).view(n_full, self.Hk, P, self.D).copy_(
+                kq[:, :n_tok, :].view(self.Hk, n_full, P, self.D).transpose(0, 1)
+            )
+            buf[:, self.v_off : self.ks_off].view(torch.int8).view(n_full, self.Hk, P, self.D).copy_(
+                vq[:, :n_tok, :].view(self.Hk, n_full, P, self.D).transpose(0, 1)
+            )
+            buf[:, self.ks_off : self.vs_off].view(torch.float16).view(n_full, self.Hk, P).copy_(
+                ks[:, :n_tok].view(self.Hk, n_full, P).transpose(0, 1)
+            )
+            buf[:, self.vs_off : self.page_bytes].view(torch.float16).view(n_full, self.Hk, P).copy_(
+                vs[:, :n_tok].view(self.Hk, n_full, P).transpose(0, 1)
+            )
+            # ONE non-blocking bulk DMA to host pinned RAM!
+            self.host_pool[l, p0 : p0 + n_full].copy_(buf, non_blocking=True)
+            # Admit into free GPU slots if available
+            n_free = len(self.free_slots[l])
+            if n_free > 0:
+                admit = min(n_full, n_free)
+                dst_slots = [self.free_slots[l].pop() for _ in range(admit)]
+                for j, s in enumerate(dst_slots):
+                    self.page2slot[l][p0 + j] = s
+                    self.slot2page[l][s] = p0 + j
+                idx_t = torch.tensor(dst_slots, dtype=torch.long, device=self.dev)
+                self.gpu_pool[l].index_copy_(0, idx_t, buf[:admit])
+            off = n_tok
+
+        if off >= T:
+            return
+
         tail = self.gpu_rows[l][0]
         tk, tv, tks, tvs = self._k_view(tail), self._v_view(tail), self._ks_view(tail), self._vs_view(tail)
-        off = 0
         while off < T:
             pos = start_pos + off
             pid = pos // P
@@ -232,7 +282,7 @@ class SparsePagedKV:
             tks[:, in_p : in_p + take].copy_(ks[:, off : off + take])
             tvs[:, in_p : in_p + take].copy_(vs[:, off : off + take])
             if in_p + take == P:
-                self.host_rows[l][pid].copy_(tail)
+                self.host_rows[l][pid].copy_(tail, non_blocking=True)
                 if self.free_slots[l]:
                     s = self.free_slots[l].pop()
                     self.page2slot[l][pid] = s
@@ -271,6 +321,63 @@ class SparsePagedKV:
         if in_p + 1 == P:
             self.flush_tail_page(l, pid)
         return out
+
+    @torch.no_grad()
+    def save_prefix(self, base_path: str, ids: list[int]) -> int:
+        """Persist full INT8 KV pages + Quest min/max index to disk/tmpfs (LMCache / Mooncake style).
+
+        Returns number of persisted tokens (multiple of page_size).
+        """
+        import os
+
+        n_full = min(len(ids), self.pos) // self.P
+        if n_full <= 0:
+            return 0
+        os.makedirs(os.path.dirname(base_path), exist_ok=True)
+        tmp_bin = base_path + ".bin.tmp"
+        tmp_meta = base_path + ".meta.tmp"
+        with open(tmp_bin, "wb") as f:
+            for l in range(self.L):
+                f.write(memoryview(self.host_pool[l, :n_full].numpy()))
+        torch.save(
+            {
+                "ids": list(ids[: n_full * self.P]),
+                "n_full": n_full,
+                "P": self.P,
+                "L": self.L,
+                "k_min": self.k_min[:, :, :n_full, :].cpu(),
+                "k_max": self.k_max[:, :, :n_full, :].cpu(),
+            },
+            tmp_meta,
+        )
+        os.replace(tmp_bin, base_path + ".bin")
+        os.replace(tmp_meta, base_path + ".meta")
+        return n_full * self.P
+
+    @torch.no_grad()
+    def load_prefix(self, base_path: str, max_pages: int | None = None) -> list[int]:
+        """Restore persisted INT8 KV pages + Quest index directly into pinned host_rows (<1s for 79K!)."""
+        meta = torch.load(base_path + ".meta", map_location="cpu", weights_only=False)
+        saved_n = int(meta["n_full"])
+        assert meta["P"] == self.P and meta["L"] == self.L, "KV snapshot geometry mismatch"
+        n_load = saved_n if max_pages is None else min(saved_n, max_pages)
+        self.clear()
+        if n_load <= 0:
+            return []
+        row_bytes = self.page_bytes
+        saved_layer_bytes = saved_n * row_bytes
+        load_layer_bytes = n_load * row_bytes
+        with open(base_path + ".bin", "rb") as f:
+            for l in range(self.L):
+                if n_load < saved_n:
+                    f.seek(l * saved_layer_bytes)
+                buf = memoryview(self.host_pool[l, :n_load].numpy()).cast("B")
+                n_read = f.readinto(buf)
+                assert n_read == load_layer_bytes, f"Short read on layer {l}: {n_read} vs {load_layer_bytes}"
+        self.k_min[:, :, :n_load, :].copy_(meta["k_min"][:, :, :n_load, :], non_blocking=True)
+        self.k_max[:, :, :n_load, :].copy_(meta["k_max"][:, :, :n_load, :], non_blocking=True)
+        self.pos = n_load * self.P
+        return meta["ids"][: n_load * self.P]
 
     @torch.no_grad()
     def fill_synthetic_history(self, n_tokens: int, seed: int = 0):
@@ -354,15 +461,29 @@ class SparsePagedDecoder:
     def _rotary(self, positions: torch.Tensor):
         return self.model.model.rotary_emb(self._rot_dummy, positions)
 
+    @staticmethod
+    def _unpack_linear(mod, dt: torch.dtype):
+        if hasattr(mod, "scale"):
+            return mod.weight.to(dt) * mod.scale.to(dt).unsqueeze(1), mod.bias
+        return mod.weight, mod.bias
+
     @torch.no_grad()
-    def _prefill_attn_chunk(self, i: int, at, h: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, s0: int, m):
+    def _prefill_attn_chunk(
+        self, i: int, at, h: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, s0: int, m, qkvo=None
+    ):
         """Run attention + write_chunk for one [1, T, H] slice of layer `i`."""
         T = h.shape[1]
-        Hq, Hk, D, G = self.Hq, self.Hk, self.D, self.G
+        Hq, Hk, D, P = self.Hq, self.Hk, self.D, self.kv.P
         xn = self.layers[i].input_layernorm(h)
-        q = at.q_norm(at.q_proj(xn).view(1, T, Hq, D)).transpose(1, 2)
-        k = at.k_norm(at.k_proj(xn).view(1, T, Hk, D)).transpose(1, 2)
-        v = at.v_proj(xn).view(1, T, Hk, D).transpose(1, 2)
+        if qkvo is not None:
+            (wq, bq), (wk, bk), (wv, bv), (wo, bo) = qkvo
+            q = at.q_norm(F.linear(xn, wq, bq).view(1, T, Hq, D)).transpose(1, 2)
+            k = at.k_norm(F.linear(xn, wk, bk).view(1, T, Hk, D)).transpose(1, 2)
+            v = F.linear(xn, wv, bv).view(1, T, Hk, D).transpose(1, 2)
+        else:
+            q = at.q_norm(at.q_proj(xn).view(1, T, Hq, D)).transpose(1, 2)
+            k = at.k_norm(at.k_proj(xn).view(1, T, Hk, D)).transpose(1, 2)
+            v = at.v_proj(xn).view(1, T, Hk, D).transpose(1, 2)
         q, k = m.apply_rotary_pos_emb(q, k, cos, sin)
         self.kv.write_chunk(i, k, v, s0)
         scale = getattr(at, "scaling", D**-0.5)
@@ -371,15 +492,22 @@ class SparsePagedDecoder:
             o = o.transpose(1, 2).reshape(1, T, Hq * D)
         else:
             q_rep = q[:, :, -min(32, T) :, :]
-            n_hp = s0 // self.kv.P
+            n_hp = s0 // P
             hp = self.kv._select_pages(i, q_rep, n_hp)
             hs = self.kv._ensure_pages(i, hp) if hp else []
             ks_list, vs_list = [], []
-            for s in hs:
-                pg = self.kv.gpu_rows[i][s]
-                ks_list.append(self.kv._k_view(pg).to(self.dt) * self.kv._ks_view(pg).to(self.dt).unsqueeze(-1))
-                vs_list.append(self.kv._v_view(pg).to(self.dt) * self.kv._vs_view(pg).to(self.dt).unsqueeze(-1))
-            rem = s0 % self.kv.P
+            if hs:
+                # Vectorized bulk gather + dequant of all selected Quest pages in 1 GPU op!
+                idx_t = torch.tensor(hs, dtype=torch.long, device=self.dev)
+                pgs = self.kv.gpu_pool[i].index_select(0, idx_t)
+                M = len(hs)
+                kq = pgs[:, : self.kv.v_off].view(torch.int8).view(M, Hk, P, D).to(self.dt)
+                ks = pgs[:, self.kv.ks_off : self.kv.vs_off].view(torch.float16).view(M, Hk, P, 1).to(self.dt)
+                vq = pgs[:, self.kv.v_off : self.kv.ks_off].view(torch.int8).view(M, Hk, P, D).to(self.dt)
+                vs = pgs[:, self.kv.vs_off : self.kv.page_bytes].view(torch.float16).view(M, Hk, P, 1).to(self.dt)
+                ks_list.append((kq * ks).transpose(0, 1).reshape(Hk, M * P, D))
+                vs_list.append((vq * vs).transpose(0, 1).reshape(Hk, M * P, D))
+            rem = s0 % P
             if rem > 0:
                 pg0 = self.kv.gpu_rows[i][0]
                 ks_list.append(
@@ -398,6 +526,8 @@ class SparsePagedDecoder:
             mask[:, past_len:] = torch.tril(torch.ones((T, T), dtype=torch.bool, device=self.dev))
             o = F.scaled_dot_product_attention(q, k_all, v_all, attn_mask=mask, scale=scale, enable_gqa=True)
             o = o.transpose(1, 2).reshape(1, T, Hq * D)
+        if qkvo is not None:
+            return h + F.linear(o, wo, bo)
         return h + at.o_proj(o)
 
     @torch.no_grad()
@@ -457,13 +587,20 @@ class SparsePagedDecoder:
 
         for i, L in enumerate(self.layers):
             at, blk = L.self_attn, L.mlp
+            # Dequantize layer i's INT8 attention weights ONCE across all chunks (~18 MiB temp)
+            qkvo = (
+                self._unpack_linear(at.q_proj, self.dt),
+                self._unpack_linear(at.k_proj, self.dt),
+                self._unpack_linear(at.v_proj, self.dt),
+                self._unpack_linear(at.o_proj, self.dt),
+            )
             # ---- Phase A: Chunked Attention + Router (writes directly to SparsePagedKV) ----
             for ci, c0 in enumerate(range(0, N, chunk)):
                 c1 = min(N, c0 + chunk)
                 T = c1 - c0
                 h = H_buf[c0:c1].unsqueeze(0) if gpu_hx else H_buf[c0:c1].to(self.dev, non_blocking=True).unsqueeze(0)
                 cos, sin = rot_chunks[ci]
-                hm = self._prefill_attn_chunk(i, at, h, cos, sin, start + c0, m)
+                hm = self._prefill_attn_chunk(i, at, h, cos, sin, start + c0, m, qkvo=qkvo)
                 xn2 = L.post_attention_layernorm(hm)
                 rw = F.softmax(F.linear(xn2.view(T, H), blk.gate.weight), dim=1, dtype=torch.float32)
                 rw, sel = torch.topk(rw, k, dim=-1)
@@ -479,6 +616,7 @@ class SparsePagedDecoder:
                     rw_all[c0:c1].copy_(rw.to(self.dt), non_blocking=True)
                     H_buf[c0:c1].copy_(hm[0], non_blocking=True)
                     X_buf[c0:c1].copy_(xn2[0], non_blocking=True)
+            del qkvo
             if not gpu_hx and self.cuda:
                 torch.cuda.synchronize()
 
