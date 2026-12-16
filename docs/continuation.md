@@ -253,6 +253,32 @@ and a fused **Paged-INT8 GQA Triton decode kernel** (`paged_gqa_decode_int8`) in
 miss; packing KV pages into a single flat DMA buffer + CUDA-graphing the attention/MoE segments is a straightforward
 next optimization.)*
 
+## 8. Head-to-Head vs `llama.cpp` (Same Machine, ≤ 8 GB VRAM)
+
+We built `llama.cpp` (`b1-451ada1`, CUDA SM_80, FlashAttention on) and benchmarked the official
+`Qwen/Qwen3-30B-A3B-GGUF` (`Q4_K_M`, 17.28 GiB) on this exact A100-40GB + 6C/12T Xeon machine (`p=128, n=64`, 12.3 GB/s
+PCIe) across classic layer offloading (`-ngl`) and modern MoE-aware offloading (`--n-cpu-moe` / `-ot`, tuned for both
+6 physical cores and 12 threads):
+
+| Engine & Config (Qwen3-30B-A3B, 4-bit) | GPU VRAM Used | Decode tok/s | Notes |
+|---|---:|---:|---|
+| `llama.cpp` (`-ngl 18`, classic layer offload) | ~6.7 GiB | 24.41 | 18/48 layers on GPU |
+| `llama.cpp` (`--n-cpu-moe 48`, all experts on CPU) | 1.1 GiB | 21.97 | Pure CPU MoE, GPU attention |
+| `llama.cpp` (`--n-cpu-moe 38`, 10 MoE layers on GPU) | 4.6 GiB | 25.73 | `-t 12` |
+| **`llama.cpp` (`--n-cpu-moe 30`, 18 MoE layers on GPU, `-t 6`)** | **7.47 GiB** | **33.35** | **Best `llama.cpp` ≤ 8 GB** (`-t 12`: 31.18 ± 12.7) |
+| *`llama.cpp` (`--n-cpu-moe 28`, 20 MoE layers on GPU, `-t 6`)* | *8.18 GiB (> 8 GB)* | *35.35* | *Exceeds 8.0 GiB budget* |
+| *`llama.cpp` (`-ngl 99`, full GPU ceiling)* | *~18.5 GiB* | *179.37* | *Fits entire model in A100* |
+| WiSP Runtime (Before — baseline CUDA graph) | 6.5 GiB | 15.83 | Fixed KV (590 slots), LRU |
+| WiSP Runtime (After — Clock-3 + Prefetch, exact) | **6.62 GiB** | **31.82** | 100% GPU compute, BF16 non-experts (2.87 GiB) |
+| **WiSP Runtime (After — Clock-3 + Prefetch + `CAM-Hybrid`)** | **6.62 GiB** | **35.42** | **+6.2% faster than best `llama.cpp` ≤ 8 GB**, PPL 7.463 |
+
+### Key Takeaways from the Comparison
+- **Python + PyTorch + Triton WiSP Runtime beats C++/CUDA `llama.cpp` at ≤ 8 GB VRAM (`35.42` vs `33.35 tok/s`)**, even
+  on a machine that favors `llama.cpp` (fast Xeon CPU + slow 12.3 GB/s PCIe Gen3!).
+- **Huge remaining upside for WiSP:** `llama.cpp` Q4_K_M quantizes non-expert weights (attention + embeddings) down to
+  `0.78 GiB`, while WiSP still keeps them in BF16 (`2.87 GiB` — a **2.1 GiB handicap**). Quantizing WiSP's non-expert
+  weights to 4/8-bit would free **~850 extra expert slots** on 8 GB VRAM.
+
 ---
 
 ## Reproducing These Experiments

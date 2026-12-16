@@ -94,7 +94,7 @@ transfer it saved.
 
 ## Not measured yet
 
-- Comparison with llama.cpp and vLLM CPU offloading on the same machine.
+- Comparison with vLLM CPU offloading on the same machine.
 - 3-bit experts with CUDA graphs across VRAM budgets (4–16 GB).
 - gpt-oss-20b adapter on a GPU and fused Triton kernels for it.
 - A real 8 GB card instead of a capped larger GPU.
@@ -185,3 +185,15 @@ MoE expert slots under an 8 GB VRAM cap):
 - **32K → 256K decode scaling (flat `6.56–6.60 GiB` peak VRAM, `98.8–99.6%` expert hit rate):**
   - `P=128, top_k=24`: `32K: 7.48` → `64K: 7.18` → `128K: 6.86` → **`256K: 6.89 tok/s`** (`68.0%` KV page hit).
   - `P=64, top_k=48`: `32K: 5.21` → `64K: 4.76` → `128K: 4.84` → **`256K: 4.98 tok/s`** (`57.5%` KV page hit).
+
+### Head-to-head vs `llama.cpp` (≤ 8 GB VRAM, same machine)
+
+Measured `llama.cpp` (`b1-451ada1`, CUDA SM_80, FlashAttention on, `Qwen3-30B-A3B-Q4_K_M.gguf`, `p=128, n=64`) on
+Machine C:
+
+- `llama.cpp` classic `-ngl 18` (~6.7 GiB): **24.41 tok/s**
+- `llama.cpp` MoE-aware `--n-cpu-moe 48` (1.1 GiB, all experts on CPU): **21.97 tok/s**
+- `llama.cpp` MoE-aware `--n-cpu-moe 30` (7.47 GiB, best ≤ 8 GB, `-t 6`): **33.35 tok/s** (`-t 12`: 31.18 ± 12.7)
+- WiSP Runtime (Clock-3 + Prefetch, exact routing, 6.62 GiB): **31.82 tok/s**
+- WiSP Runtime (Clock-3 + Prefetch + `CAM-Hybrid(0.65, 0.10)`, 6.62 GiB): **35.42 tok/s** (**+6.2%** over best-tuned
+  `llama.cpp` ≤ 8 GB, PPL `7.463` vs `7.546`). Full table in [docs/continuation.md](continuation.md).
