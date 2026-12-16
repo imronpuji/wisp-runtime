@@ -58,7 +58,10 @@ def main():
     ap.add_argument("--n-new", type=int, default=64)
     ap.add_argument("--int8-nonexperts", action="store_true")
     ap.add_argument("--page-size", type=int, default=64)
+    ap.add_argument("--rescore-every", type=int, default=8)
+    ap.add_argument("--no-graph", action="store_true")
     ap.add_argument("--skip-niah", action="store_true")
+    ap.add_argument("--ctxs", default="32768,65536,131072,262016")
     ap.add_argument("--model-dir", default=os.environ.get("WISP_MODEL"))
     ap.add_argument("--out", default="results/sparse_kv_256k.jsonl")
     a = ap.parse_args()
@@ -103,7 +106,15 @@ def main():
         flush=True,
     )
     configure(rt, slots, "clock", "transfer", prefetch=True, vram_cap_gb=a.vram_gb)
-    dec = SparsePagedDecoder(model, rt, kv, miss_skip_thresh=0.10, sub_ratio=0.65)
+    dec = SparsePagedDecoder(
+        model,
+        rt,
+        kv,
+        use_graph=not a.no_graph,
+        rescore_every=a.rescore_every,
+        miss_skip_thresh=0.10,
+        sub_ratio=0.65,
+    )
 
     # ---- 1. Real Needle-in-a-Haystack at 16K context ----
     if not a.skip_niah:
@@ -160,7 +171,7 @@ def main():
     )
     print("-" * 72, flush=True)
     seed_prompt = tok("Explain the key engineering tradeoffs of virtual memory in operating systems:", return_tensors="pt").input_ids[0]
-    for ctx in (32768, 65536, 131072, 262016):
+    for ctx in [int(x) for x in a.ctxs.split(",")]:
         if ctx + a.n_new + 64 > a.max_ctx:
             continue
         kv.clear()

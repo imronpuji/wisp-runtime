@@ -192,7 +192,7 @@ def sample(logits, temp, top_k=40):
 
 @app.get("/", response_class=HTMLResponse)
 def index():
-    return HTML
+    return HTML.replace("8 GB VRAM", f"{STATE.get('vram_gb', 8):g} GB VRAM")
 
 
 @app.post("/reset")
@@ -362,6 +362,7 @@ def main():
     STATE["slots"] = slots
     STATE["max_ctx"] = a.max_ctx
     STATE["bits"] = a.bits
+    STATE["vram_gb"] = a.vram_gb
     print(f"[chat128k] ready on http://127.0.0.1:{a.port}", flush=True)
     uvicorn.run(app, host="127.0.0.1", port=a.port, log_level="warning")
 

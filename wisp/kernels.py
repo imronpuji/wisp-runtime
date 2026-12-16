@@ -523,19 +523,95 @@ def gqa_decode_attn(q, kc, vc, pos_t, scale, ks=None, vs=None, block_t=64):
 
 
 # ---------------------------------------------------------------------------------------------
-# Paged INT8 GQA decode attention (for Sparse KV Paging: 64K-256K context on 8 GB VRAM).
-# Attends over `n_pages` selected GPU cache slots (each of size `PAGE_SIZE`, last page valid up to `tail_len`).
+# Flat 1-DMA Paged INT8 KV kernels (CUDA-graph safe for 128K-256K context on 8 GB VRAM).
+# Each KV page in `pool_ptr` is one flat uint8 row of `PAGE_BYTES`:
+#   [ K_i8: Hk*P*D | V_i8: Hk*P*D | Ks_f16: Hk*P*2 | Vs_f16: Hk*P*2 ]
 # ---------------------------------------------------------------------------------------------
+@triton.jit
+def _kv_append_int8_kernel(
+    k_ptr,
+    v_ptr,
+    pool_ptr,
+    kmin_ptr,
+    kmax_ptr,
+    ctl_ptr,
+    HK: tl.constexpr,
+    PAGE_SIZE: tl.constexpr,
+    D: tl.constexpr,
+    MAX_PAGES: tl.constexpr,
+    V_OFF: tl.constexpr,
+    KS_OFF: tl.constexpr,
+    VS_OFF: tl.constexpr,
+):
+    """Quantize 1 token (k, v) to INT8 into tail slot 0 at in_p, and update Quest k_min/k_max[hk, pid]."""
+    hk = tl.program_id(0)
+    pid = tl.load(ctl_ptr + 2).to(tl.int64)
+    in_p = tl.load(ctl_ptr + 3).to(tl.int64)
+    d = tl.arange(0, D)
+
+    kv_in_off = hk.to(tl.int64) * D + d
+    k = tl.load(k_ptr + kv_in_off).to(tl.float32)
+    v = tl.load(v_ptr + kv_in_off).to(tl.float32)
+
+    ks = tl.maximum(tl.max(tl.abs(k), axis=0), 1e-5) / 127.0
+    vs = tl.maximum(tl.max(tl.abs(v), axis=0), 1e-5) / 127.0
+    ks16 = ks.to(tl.float16)
+    vs16 = vs.to(tl.float16)
+    kq = tl.extra.cuda.libdevice.rint(k / ks16.to(tl.float32)) if False else (k / ks16.to(tl.float32))
+    # Round to nearest integer (Triton interpreter + GPU safe)
+    kq = tl.where(kq >= 0.0, tl.floor(kq + 0.5), tl.ceil(kq - 0.5))
+    kq = tl.maximum(tl.minimum(kq, 127.0), -127.0).to(tl.int8)
+    vq = v / vs16.to(tl.float32)
+    vq = tl.where(vq >= 0.0, tl.floor(vq + 0.5), tl.ceil(vq - 0.5))
+    vq = tl.maximum(tl.minimum(vq, 127.0), -127.0).to(tl.int8)
+
+    # Write into slot 0 of pool_ptr
+    k_dst = pool_ptr.to(tl.pointer_type(tl.int8)) + (hk.to(tl.int64) * PAGE_SIZE + in_p) * D + d
+    v_dst = (pool_ptr + V_OFF).to(tl.pointer_type(tl.int8)) + (hk.to(tl.int64) * PAGE_SIZE + in_p) * D + d
+    ks_dst = (pool_ptr + KS_OFF).to(tl.pointer_type(tl.float16)) + hk.to(tl.int64) * PAGE_SIZE + in_p
+    vs_dst = (pool_ptr + VS_OFF).to(tl.pointer_type(tl.float16)) + hk.to(tl.int64) * PAGE_SIZE + in_p
+    tl.store(k_dst, kq)
+    tl.store(v_dst, vq)
+    tl.store(ks_dst, ks16)
+    tl.store(vs_dst, vs16)
+
+    # Update Quest k_min / k_max [Hk, MAX_PAGES, D]
+    mm_off = (hk.to(tl.int64) * MAX_PAGES + pid) * D + d
+    old_min = tl.load(kmin_ptr + mm_off).to(tl.float32)
+    old_max = tl.load(kmax_ptr + mm_off).to(tl.float32)
+    tl.store(kmin_ptr + mm_off, tl.minimum(old_min, k))
+    tl.store(kmax_ptr + mm_off, tl.maximum(old_max, k))
+
+
+def kv_append_int8(k_new, v_new, pool_l, kmin_l, kmax_l, ctl, page_size, v_off, ks_off, vs_off):
+    """Append 1 token (k_new, v_new: [1,Hk,1,D]) into flat tail slot 0 of `pool_l` and update kmin/kmax."""
+    Hk, D = k_new.shape[1], k_new.shape[3]
+    max_pages = kmin_l.shape[1]
+    _kv_append_int8_kernel[(Hk,)](
+        k_new.contiguous(),
+        v_new.contiguous(),
+        pool_l,
+        kmin_l,
+        kmax_l,
+        ctl,
+        HK=Hk,
+        PAGE_SIZE=page_size,
+        D=D,
+        MAX_PAGES=max_pages,
+        V_OFF=v_off,
+        KS_OFF=ks_off,
+        VS_OFF=vs_off,
+        num_warps=2,
+    )
+
+
 @triton.jit
 def _paged_gqa_decode_int8_kernel(
     q_ptr,
-    k_pool_ptr,
-    v_pool_ptr,
-    ks_pool_ptr,
-    vs_pool_ptr,
+    pool_ptr,
     slots_ptr,
-    n_pages,
-    tail_len,
+    n_pages_ptr,
+    in_p_ptr,
     out_ptr,
     scale,
     HK: tl.constexpr,
@@ -543,43 +619,50 @@ def _paged_gqa_decode_int8_kernel(
     PAGE_SIZE: tl.constexpr,
     D: tl.constexpr,
     BLOCK_T: tl.constexpr,
+    PAGE_BYTES: tl.constexpr,
+    V_OFF: tl.constexpr,
+    KS_OFF: tl.constexpr,
+    VS_OFF: tl.constexpr,
 ):
     hk = tl.program_id(0)
     g = tl.program_id(1)
     hq = hk * G + g
     d = tl.arange(0, D)
     q = tl.load(q_ptr + hq * D + d).to(tl.float32) * scale
+    n_pages = tl.load(n_pages_ptr).to(tl.int32)
+    tail_len = tl.load(in_p_ptr).to(tl.int32) + 1
 
     m_i = -1.0e9
     l_i = 0.0
     acc = tl.zeros([D], dtype=tl.float32)
 
-    SLOT_KV_STRIDE: tl.constexpr = HK * PAGE_SIZE * D
     HEAD_KV_STRIDE: tl.constexpr = PAGE_SIZE * D
-    SLOT_SC_STRIDE: tl.constexpr = HK * PAGE_SIZE
     HEAD_SC_STRIDE: tl.constexpr = PAGE_SIZE
     SUB_BLOCKS: tl.constexpr = PAGE_SIZE // BLOCK_T
 
     for pi in range(n_pages):
         slot = tl.load(slots_ptr + pi).to(tl.int64)
         valid_len = tl.where(pi == n_pages - 1, tail_len, PAGE_SIZE)
-        k_base = slot * SLOT_KV_STRIDE + hk.to(tl.int64) * HEAD_KV_STRIDE
-        s_base = slot * SLOT_SC_STRIDE + hk.to(tl.int64) * HEAD_SC_STRIDE
+        page_base = pool_ptr + slot * PAGE_BYTES
+        k_base = page_base.to(tl.pointer_type(tl.int8)) + hk.to(tl.int64) * HEAD_KV_STRIDE
+        v_base = (page_base + V_OFF).to(tl.pointer_type(tl.int8)) + hk.to(tl.int64) * HEAD_KV_STRIDE
+        ks_base = (page_base + KS_OFF).to(tl.pointer_type(tl.float16)) + hk.to(tl.int64) * HEAD_SC_STRIDE
+        vs_base = (page_base + VS_OFF).to(tl.pointer_type(tl.float16)) + hk.to(tl.int64) * HEAD_SC_STRIDE
         for sb in range(SUB_BLOCKS):
             t0 = sb * BLOCK_T
             offs_t = t0 + tl.arange(0, BLOCK_T)
             tmask = offs_t < valid_len
-            kv_off = k_base + offs_t[:, None].to(tl.int64) * D + d[None, :]
-            k = tl.load(k_pool_ptr + kv_off, mask=tmask[:, None], other=0).to(tl.float32)
-            ks = tl.load(ks_pool_ptr + s_base + offs_t, mask=tmask, other=0.0).to(tl.float32)
+            kv_off = offs_t[:, None].to(tl.int64) * D + d[None, :]
+            k = tl.load(k_base + kv_off, mask=tmask[:, None], other=0).to(tl.float32)
+            ks = tl.load(ks_base + offs_t, mask=tmask, other=0.0).to(tl.float32)
             qk = tl.sum(k * q[None, :], axis=1) * ks
             qk = tl.where(tmask, qk, -1.0e9)
             m_new = tl.maximum(m_i, tl.max(qk, axis=0))
             alpha = tl.exp(m_i - m_new)
             p = tl.where(tmask, tl.exp(qk - m_new), 0.0)
             l_i = l_i * alpha + tl.sum(p, axis=0)
-            v = tl.load(v_pool_ptr + kv_off, mask=tmask[:, None], other=0).to(tl.float32)
-            vs = tl.load(vs_pool_ptr + s_base + offs_t, mask=tmask, other=0.0).to(tl.float32)
+            v = tl.load(v_base + kv_off, mask=tmask[:, None], other=0).to(tl.float32)
+            vs = tl.load(vs_base + offs_t, mask=tmask, other=0.0).to(tl.float32)
             acc = acc * alpha + tl.sum((p * vs)[:, None] * v, axis=0)
             m_i = m_new
 
@@ -587,31 +670,28 @@ def _paged_gqa_decode_int8_kernel(
     tl.store(out_ptr + hq * D + d, out)
 
 
-def paged_gqa_decode_int8(q, k_pool, v_pool, ks_pool, vs_pool, slots, tail_len, scale, block_t=64):
-    """q: [1, Hq, 1, D] contiguous; k_pool/v_pool: [gpu_pages, Hk, P, D] int8;
-    ks_pool/vs_pool: [gpu_pages, Hk, P] fp16; slots: int32/int64 [n_pages] on device (last slot is active tail).
-    Returns [1, Hq, 1, D] in q.dtype."""
+def paged_gqa_decode_int8(q, pool_l, slots, n_pages_t, in_p_t, scale, hk, page_size, v_off, ks_off, vs_off, block_t=64):
+    """CUDA-graph-safe Paged INT8 GQA decode attention over flat 1-DMA `pool_l` [gpu_pages, PAGE_BYTES] uint8."""
     Hq, D = q.shape[1], q.shape[3]
-    Hk, P = k_pool.shape[1], k_pool.shape[2]
-    G = Hq // Hk
-    n_pages = int(slots.numel())
+    G = Hq // hk
     out = torch.empty((1, Hq, 1, D), dtype=q.dtype, device=q.device)
-    _paged_gqa_decode_int8_kernel[(Hk, G)](
+    _paged_gqa_decode_int8_kernel[(hk, G)](
         q.contiguous(),
-        k_pool,
-        v_pool,
-        ks_pool,
-        vs_pool,
-        slots.contiguous(),
-        n_pages,
-        int(tail_len),
+        pool_l,
+        slots,
+        n_pages_t,
+        in_p_t,
         out,
         float(scale),
-        HK=Hk,
+        HK=hk,
         G=G,
-        PAGE_SIZE=P,
+        PAGE_SIZE=page_size,
         D=D,
-        BLOCK_T=min(block_t, P),
+        BLOCK_T=min(block_t, page_size),
+        PAGE_BYTES=pool_l.shape[1],
+        V_OFF=v_off,
+        KS_OFF=ks_off,
+        VS_OFF=vs_off,
         num_warps=4,
     )
     return out

@@ -182,9 +182,12 @@ MoE expert slots under an 8 GB VRAM cap):
 
 - **Real Needle-in-a-Haystack (16,071 tokens, passkey `739412` at 50% depth, evicted to CPU RAM):** **PASS** (exact
   recall `'739412'` with `P=64, top_k=48`, peak VRAM `6.96 GiB`).
-- **32K → 256K decode scaling (flat `6.56–6.60 GiB` peak VRAM, `98.8–99.6%` expert hit rate):**
-  - `P=128, top_k=24`: `32K: 7.48` → `64K: 7.18` → `128K: 6.86` → **`256K: 6.89 tok/s`** (`68.0%` KV page hit).
-  - `P=64, top_k=48`: `32K: 5.21` → `64K: 4.76` → `128K: 4.84` → **`256K: 4.98 tok/s`** (`57.5%` KV page hit).
+- **32K → 256K decode scaling (flat `6.56–6.60 GiB` peak VRAM, `98.8–99.9%` expert hit rate):**
+  - Eager (`R=1`): `P=128` **6.89 tok/s** (4-bit) / **8.15 tok/s** (3-bit); `P=64` **4.98 tok/s** (4-bit, NIAH PASS).
+  - **CUDA-Graphed + Flat 1-DMA KV Pages + Periodic Quest Re-Scoring (`rescore_every = R`, TidalDecode/ArkVale-style, INT8 non-experts, `6.57 GiB` peak):**
+    - `P=64, R=8` (4-bit, `1,902` slots, **16K NIAH PASS `'739412'`**): **22.48 tok/s @ 128K**, **22.21 tok/s @ 256K** (**4.46×** vs eager).
+    - `P=128, R=16` (4-bit, `1,941` slots): **27.13 tok/s @ 128K**, **27.66 tok/s @ 256K** (`99.8%` ExpHit, `4.3 MB/tok` KV H2D).
+    - `P=128, R=16` (3-bit, `2,539` slots): **27.42 tok/s @ 128K**, **28.68 tok/s @ 256K** (`99.9%` ExpHit, `4.3 MB/tok` KV H2D).
 
 ### Head-to-head vs `llama.cpp` (≤ 8 GB VRAM, same machine)
 
