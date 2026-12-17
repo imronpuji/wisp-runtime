@@ -291,7 +291,10 @@ def _make_aux_decoder(max_tokens: int):
         recent_pages=8,
         device="cuda",
         pin=False,
+        kv_bits=kv_main.kv_bits,
+        kascade_stride=kv_main.kascade_stride,
     )
+    aux_kv.vo_folded = kv_main.vo_folded
     aux_dec = SparsePagedDecoder(
         dec_main.model,
         dec_main.rt,
@@ -652,6 +655,8 @@ def main():
     ap.add_argument("--rescore-every", type=int, default=8)
     ap.add_argument("--kv-bits", type=int, default=4, choices=(4, 8), help="KV cache precision: 4 (SAW-INT4 + FOSCAR) or 8 (INT8)")
     ap.add_argument("--kascade-stride", type=int, default=4, help="Kascade cross-layer anchor reuse stride (1=every layer)")
+    ap.add_argument("--zero-sync", action=argparse.BooleanOptionalAction, default=True, help="Zero-Sync single-graph 48L decode (default ON)")
+    ap.add_argument("--max-admit", type=int, default=32, help="Max missed experts admitted async per token in zero-sync mode")
     ap.add_argument("--spec-draft", type=int, default=0, help="Experimental SuffixDecoding max draft tokens (0 disables; default 0 for 128-expert MoE)")
     ap.add_argument("--port", type=int, default=8001)
     ap.add_argument("--model-id", default="wisp-qwen3-coder-30b-a3b")
@@ -684,9 +689,17 @@ def main():
         f"kv_gpu={kv.gpu_bytes/GIB:.2f}GiB | expert_slots={slots}",
         flush=True,
     )
-    configure(rt, slots, "clock", "transfer", prefetch=True, vram_cap_gb=a.vram_gb)
+    configure(rt, slots, "clock", "transfer", prefetch=(not a.zero_sync), vram_cap_gb=a.vram_gb)
     dec = SparsePagedDecoder(
-        model, rt, kv, use_graph=True, rescore_every=a.rescore_every, miss_skip_thresh=0.10, sub_ratio=0.65
+        model,
+        rt,
+        kv,
+        use_graph=True,
+        rescore_every=a.rescore_every,
+        miss_skip_thresh=0.10,
+        sub_ratio=0.65,
+        zero_sync=a.zero_sync,
+        max_admit_per_tok=a.max_admit,
     )
     # Warm Triton kernels + capture CUDA graphs once on startup
     dummy = torch.tensor([1, 2, 3, 4], dtype=torch.long)
