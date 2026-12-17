@@ -1,16 +1,19 @@
-"""OpenAI-compatible streaming SSE server for Qwen4-35B-A3B on WiSP Runtime (50+ tok/s Single-Graph CUDA).
+"""OpenAI-compatible Continuous-Batching streaming SSE server for Qwen4-35B-A3B on WiSP Runtime.
+
+Supports 1..40+ concurrent users via bucketed Single-Graph 40-Layer CUDA Graphs, GPU slot-pooled
+Gated DeltaNet conv/recurrent states, and SharedPagedKV INT8 paged attention for QSA layers.
 
 Usage:
-  python3 scripts/serve_qwen4.py --model /content/data/Qwen4-35B-A3B-FP8 --stores /content/data/stores --port 8001
+  python3 scripts/serve_qwen4.py --model /content/data/Qwen4-35B-A3B-FP8 --stores /content/data/stores --max-batch 40 --kv-pages 1280 --port 8001
 """
 
 from __future__ import annotations
 
 import argparse
+import asyncio
 import json
 import os
 import sys
-import threading
 import time
 import uuid
 
@@ -22,52 +25,31 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 
-from wisp.qwen4 import WispQwen4GraphDecoder, load_qwen4_wisp
+from wisp.qwen4 import load_qwen4_wisp
+from wisp.qwen4_batch import Qwen4ContinuousBatchEngine
 
-app = FastAPI(title="WiSP Runtime — Qwen4-35B-A3B")
+app = FastAPI(title="WiSP Runtime — Qwen4-35B-A3B Continuous Batching")
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 
 STATE: dict = {
-    "dec": None,
+    "engine": None,
     "tok": None,
     "gpu_pool": None,
     "model_id": "wisp-qwen4-35b-a3b",
-    "lock": threading.Lock(),
-    "stop_ids": set(),
-    "total_tokens": 0,
-    "requests": 0,
+    "max_seq": 32768,
 }
-
-
-def _sample(logits_1d: torch.Tensor, temp: float, top_p: float, top_k: int, rep_penalty: float, seen: list[int]) -> int:
-    lf = logits_1d.float().clone()
-    if rep_penalty > 1.0 and seen:
-        idx = torch.tensor(seen[-128:], dtype=torch.long, device=lf.device)
-        sc = lf.index_select(0, idx)
-        sc = torch.where(sc > 0, sc / rep_penalty, sc * rep_penalty)
-        lf.index_copy_(0, idx, sc)
-    if temp <= 0.0:
-        return int(lf.argmax(-1).item())
-    lf = lf / temp
-    k = min(max(1, top_k), lf.shape[-1])
-    top_v, top_i = lf.topk(k, dim=-1)
-    probs = torch.softmax(top_v, dim=-1)
-    if 0.0 < top_p < 1.0:
-        cdf = torch.cumsum(probs, dim=-1)
-        probs = probs.masked_fill((cdf - probs) > top_p, 0.0)
-        probs = probs / probs.sum().clamp_min(1e-9)
-    return int(top_i[torch.multinomial(probs, 1)].item())
 
 
 @app.get("/health")
 def health():
+    eng: Qwen4ContinuousBatchEngine = STATE["engine"]
     return {
         "status": "ok",
-        "mode": "qwen4_single_graph",
+        "mode": "qwen4_continuous_batch",
         "model": STATE["model_id"],
+        "max_batch": eng.max_batch if eng else 0,
         "vram_gib": round(torch.cuda.memory_allocated() / 2**30, 2),
-        "requests": STATE["requests"],
-        "total_tokens": STATE["total_tokens"],
+        **(eng.stats if eng else {}),
     }
 
 
@@ -92,8 +74,7 @@ async def chat_completions(request: Request):
     enable_thinking = bool(body.get("enable_thinking", False))
 
     tok = STATE["tok"]
-    dec: WispQwen4GraphDecoder = STATE["dec"]
-    stop_ids = STATE["stop_ids"]
+    eng: Qwen4ContinuousBatchEngine = STATE["engine"]
     req_id = f"chatcmpl-{uuid.uuid4().hex[:12]}"
     created = int(time.time())
 
@@ -103,61 +84,61 @@ async def chat_completions(request: Request):
         )
     except TypeError:
         prompt_text = tok.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
-    ids = tok([prompt_text], return_tensors="pt").input_ids.to(dec.dev)
-    if ids.shape[1] > dec.max_seq - max_tokens - 16:
-        ids = ids[:, -(dec.max_seq - max_tokens - 16) :]
+
+    ids = tok.encode(prompt_text, add_special_tokens=False)
+    max_prompt = max(128, STATE["max_seq"] - max_tokens - 16)
+    if len(ids) > max_prompt:
+        ids = ids[-max_prompt:]
+
+    out_q = eng.submit(
+        prompt_ids=ids,
+        max_new=max_tokens,
+        temp=temp,
+        top_p=top_p,
+        top_k=top_k,
+        rep_penalty=rep_penalty,
+    )
 
     if stream:
-        def gen_sse():
-            with STATE["lock"]:
-                logits = dec.prefill(ids)
-                seen: list[int] = []
-                prev_text = ""
-                STATE["requests"] += 1
-                for step_i in range(max_tokens):
-                    tid = _sample(logits[0], temp, top_p, top_k, rep_penalty, seen)
-                    if tid in stop_ids:
-                        break
-                    seen.append(tid)
-                    STATE["total_tokens"] += 1
-                    cur_text = tok.decode(seen, skip_special_tokens=True)
-                    delta = cur_text[len(prev_text) :]
-                    prev_text = cur_text
-                    if delta:
-                        chunk = {
-                            "id": req_id,
-                            "object": "chat.completion.chunk",
-                            "created": created,
-                            "model": STATE["model_id"],
-                            "choices": [{"index": 0, "delta": {"content": delta}, "finish_reason": None}],
-                        }
-                        yield f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n"
-                    if step_i + 1 < max_tokens:
-                        logits = dec.step(tid)
-                done_chunk = {
-                    "id": req_id,
-                    "object": "chat.completion.chunk",
-                    "created": created,
-                    "model": STATE["model_id"],
-                    "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
-                }
-                yield f"data: {json.dumps(done_chunk)}\n\ndata: [DONE]\n\n"
+
+        async def gen_sse():
+            seen: list[int] = []
+            prev_text = ""
+            while True:
+                tid = await asyncio.to_thread(out_q.get)
+                if tid is None:
+                    break
+                seen.append(tid)
+                cur_text = tok.decode(seen, skip_special_tokens=True)
+                delta = cur_text[len(prev_text) :]
+                prev_text = cur_text
+                if delta:
+                    chunk = {
+                        "id": req_id,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": STATE["model_id"],
+                        "choices": [{"index": 0, "delta": {"content": delta}, "finish_reason": None}],
+                    }
+                    yield f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n"
+            done_chunk = {
+                "id": req_id,
+                "object": "chat.completion.chunk",
+                "created": created,
+                "model": STATE["model_id"],
+                "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+            }
+            yield f"data: {json.dumps(done_chunk)}\n\ndata: [DONE]\n\n"
 
         return StreamingResponse(gen_sse(), media_type="text/event-stream")
 
-    with STATE["lock"]:
-        logits = dec.prefill(ids)
-        seen: list[int] = []
-        STATE["requests"] += 1
-        for step_i in range(max_tokens):
-            tid = _sample(logits[0], temp, top_p, top_k, rep_penalty, seen)
-            if tid in stop_ids:
-                break
-            seen.append(tid)
-            STATE["total_tokens"] += 1
-            if step_i + 1 < max_tokens:
-                logits = dec.step(tid)
-        text = tok.decode(seen, skip_special_tokens=True)
+    seen: list[int] = []
+    while True:
+        tid = await asyncio.to_thread(out_q.get)
+        if tid is None:
+            break
+        seen.append(tid)
+    text = tok.decode(seen, skip_special_tokens=True)
 
     return JSONResponse(
         {
@@ -166,23 +147,29 @@ async def chat_completions(request: Request):
             "created": created,
             "model": STATE["model_id"],
             "choices": [{"index": 0, "message": {"role": "assistant", "content": text}, "finish_reason": "stop"}],
-            "usage": {"prompt_tokens": int(ids.shape[1]), "completion_tokens": len(seen), "total_tokens": int(ids.shape[1]) + len(seen)},
+            "usage": {
+                "prompt_tokens": len(ids),
+                "completion_tokens": len(seen),
+                "total_tokens": len(ids) + len(seen),
+            },
         }
     )
 
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--model", default="/content/data/Qwen4-35B-A3B-FP8")
-    ap.add_argument("--stores", default="/content/data/stores")
+    ap.add_argument("--model", default=os.environ.get("WISP_MODEL", "/content/data/Qwen4-35B-A3B-FP8"))
+    ap.add_argument("--stores", default=os.environ.get("WISP_STORES", "/content/data/stores"))
     ap.add_argument("--bits", type=int, default=4)
-    ap.add_argument("--max-seq", type=int, default=8192)
+    ap.add_argument("--max-batch", type=int, default=40)
+    ap.add_argument("--kv-pages", type=int, default=1280)
+    ap.add_argument("--max-seq", type=int, default=32768)
+    ap.add_argument("--warmup", default="1,5,10,20,40", help="Comma-separated CUDA graph buckets to pre-capture")
     ap.add_argument("--port", type=int, default=8001)
-    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--host", default="0.0.0.0")
     a = ap.parse_args()
 
     model, tok, gpu_pool = load_qwen4_wisp(a.model, a.stores, bits=a.bits)
-    dec = WispQwen4GraphDecoder(model, tok, max_seq=a.max_seq)
     stop_ids = set()
     eos = model.config.eos_token_id
     if isinstance(eos, list):
@@ -192,8 +179,20 @@ def main():
     if tok.eos_token_id is not None:
         stop_ids.add(int(tok.eos_token_id))
 
-    STATE.update({"dec": dec, "tok": tok, "gpu_pool": gpu_pool, "stop_ids": stop_ids})
-    print(f"[qwen4-api] Ready on http://{a.host}:{a.port}/v1 (max_seq={a.max_seq})", flush=True)
+    engine = Qwen4ContinuousBatchEngine(
+        model, tok, stop_ids=stop_ids, max_batch=a.max_batch, kv_pages=a.kv_pages
+    )
+    if a.warmup.strip():
+        sizes = tuple(int(x) for x in a.warmup.split(",") if x.strip())
+        engine.warmup_graphs(sizes=sizes)
+    engine.start()
+
+    STATE.update({"engine": engine, "tok": tok, "gpu_pool": gpu_pool, "max_seq": a.max_seq})
+    print(
+        f"[qwen4-api] Continuous Batching Ready on http://{a.host}:{a.port}/v1 "
+        f"(max_batch={a.max_batch}, kv_pages={a.kv_pages})",
+        flush=True,
+    )
     uvicorn.run(app, host=a.host, port=a.port, log_level="warning")
 
 

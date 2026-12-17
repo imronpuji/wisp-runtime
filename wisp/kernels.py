@@ -2658,6 +2658,60 @@ def conv1d_silu_update4(state: torch.Tensor, x: torch.Tensor, weight: torch.Tens
     return out
 
 
+@triton.jit
+def _conv1d_silu_update4_batched_kernel(
+    state_pool_ptr,
+    slots_ptr,
+    x_ptr,
+    w_ptr,
+    out_ptr,
+    C: tl.constexpr,
+    BLOCK_C: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    b = tl.program_id(1)
+    c = pid * BLOCK_C + tl.arange(0, BLOCK_C)
+    mask = c < C
+    c64 = c.to(tl.int64)
+    b64 = b.to(tl.int64)
+    slot = tl.load(slots_ptr + b).to(tl.int64)
+    s_base = slot * C * 4 + c64 * 4
+    w_base = c64 * 4
+    x_off = b64 * C + c64
+
+    v1 = tl.load(state_pool_ptr + s_base + 1, mask=mask, other=0.0).to(tl.float32)
+    v2 = tl.load(state_pool_ptr + s_base + 2, mask=mask, other=0.0).to(tl.float32)
+    v3 = tl.load(state_pool_ptr + s_base + 3, mask=mask, other=0.0).to(tl.float32)
+    vx = tl.load(x_ptr + x_off, mask=mask, other=0.0).to(tl.float32)
+
+    tl.store(state_pool_ptr + s_base + 0, v1, mask=mask)
+    tl.store(state_pool_ptr + s_base + 1, v2, mask=mask)
+    tl.store(state_pool_ptr + s_base + 2, v3, mask=mask)
+    tl.store(state_pool_ptr + s_base + 3, vx, mask=mask)
+
+    w0 = tl.load(w_ptr + w_base + 0, mask=mask, other=0.0).to(tl.float32)
+    w1 = tl.load(w_ptr + w_base + 1, mask=mask, other=0.0).to(tl.float32)
+    w2 = tl.load(w_ptr + w_base + 2, mask=mask, other=0.0).to(tl.float32)
+    w3 = tl.load(w_ptr + w_base + 3, mask=mask, other=0.0).to(tl.float32)
+    acc = v1 * w0 + v2 * w1 + v3 * w2 + vx * w3
+    tl.store(out_ptr + x_off, acc * tl.sigmoid(acc), mask=mask)
+
+
+def conv1d_silu_update4_batched(
+    state_pool: torch.Tensor, slots: torch.Tensor, x: torch.Tensor, weight: torch.Tensor
+) -> torch.Tensor:
+    """Batched in-place 4-tap depthwise conv1d + SiLU update via slot indirection (CUDA-graph safe).
+    state_pool: [S, C, 4], slots: [B] int32, x: [B, 1, C], weight: [C, 4] -> [B, 1, C].
+    """
+    B = slots.shape[0]
+    C = state_pool.shape[1]
+    out = torch.empty((B, 1, C), dtype=x.dtype, device=x.device)
+    _conv1d_silu_update4_batched_kernel[(triton.cdiv(C, 256), B)](
+        state_pool, slots, x.contiguous(), weight.contiguous(), out, C=C, BLOCK_C=256, num_warps=4
+    )
+    return out
+
+
 # ---------------------------------------------------------------------------------------------
 # Qwen4 Dynamic-Length Static-Cache BF16 GQA Decode (CUDA-Graph Safe, Split-KV FlashDecoding)
 # Loops ONLY 0..pos (read from GPU pos_ptr) instead of scanning all 8192 masked KV slots!

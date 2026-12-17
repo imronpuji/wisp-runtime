@@ -142,7 +142,7 @@ class WispQwen4Experts(nn.Module):
     def forward(self, hidden_states: torch.Tensor, top_k_index: torch.Tensor, top_k_weights: torch.Tensor) -> torch.Tensor:
         # hidden_states: [N, H], top_k_index: [N, K], top_k_weights: [N, K]
         N, K = top_k_index.shape
-        if N >= 32:
+        if N >= 32 and not torch.cuda.is_current_stream_capturing():
             return moe_prefill_q4_grouped(
                 self.gpu_pool, self.slot_row, top_k_index, top_k_weights, hidden_states, self.n, self.H, self.I, self.E, self.group
             )
