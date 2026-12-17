@@ -12,6 +12,7 @@ Usage:
 
 import argparse
 import asyncio
+from collections import OrderedDict
 import hashlib
 import json
 import os
@@ -202,6 +203,27 @@ def parse_tool_calls(text: str):
     return clean, calls
 
 
+_PREFIX_TOK_LOCK = threading.Lock()
+_PREFIX_TOK_CACHE: OrderedDict[str, list[int]] = OrderedDict()
+_PREFIX_TOK_MAX = 64
+
+
+def _tokenize_cached_prefix(tok, sys_text: str) -> list[int]:
+    key = hashlib.blake2b(sys_text.encode("utf-8"), digest_size=16).hexdigest()
+    with _PREFIX_TOK_LOCK:
+        hit = _PREFIX_TOK_CACHE.get(key)
+        if hit is not None:
+            _PREFIX_TOK_CACHE.move_to_end(key)
+            return hit
+        # Single-flight under lock: when 40 users arrive simultaneously with the same 40K system+tools
+        # prompt, only 1 thread tokenizes it and the other 39 reuse it in <0.1ms!
+        sys_ids = tok.encode(sys_text, add_special_tokens=False)
+        _PREFIX_TOK_CACHE[key] = sys_ids
+        if len(_PREFIX_TOK_CACHE) > _PREFIX_TOK_MAX:
+            _PREFIX_TOK_CACHE.popitem(last=False)
+        return sys_ids
+
+
 def build_prompt_ids(messages, tools, max_new):
     tok = STATE["tok"]
     norm = normalize_messages(messages)
@@ -234,18 +256,14 @@ def build_prompt_ids(messages, tools, max_new):
         e = text.find("<|im_end|>")
         if e != -1:
             sys_end = e + len("<|im_end|>")
-            try:
-                enc = tok(text, return_offsets_mapping=True)
-                prefix_tokens = sum(1 for (_s, en) in enc["offset_mapping"] if en <= sys_end)
-                ids = enc["input_ids"]
-            except Exception:
-                ids = tok(text[:sys_end]).input_ids
-                prefix_tokens = len(ids)
-                ids = tok(text).input_ids
+            sys_ids = _tokenize_cached_prefix(tok, text[:sys_end])
+            suf_ids = tok.encode(text[sys_end:], add_special_tokens=False)
+            prefix_tokens = len(sys_ids)
+            ids = sys_ids + suf_ids
         else:
-            ids = tok(text).input_ids
+            ids = tok.encode(text, add_special_tokens=False)
     else:
-        ids = tok(text).input_ids
+        ids = tok.encode(text, add_special_tokens=False)
     ids = ids[-(STATE["max_ctx"] - max_new - 16) :]
     return ids, prefix_tokens
 
