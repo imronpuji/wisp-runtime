@@ -908,6 +908,7 @@ class SparsePagedDecoder:
         last_h = H_buf[-1:].unsqueeze(0) if gpu_hx else H_buf[-1:].to(self.dev).unsqueeze(0)
         logits = self.model.lm_head(self.model.model.norm(last_h)).view(1, -1)
         self.kv.pos = start + N
+        self._active_valid = False
         self._steps_since_rescore = self.rescore_every
         return logits
 
