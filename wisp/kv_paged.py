@@ -633,6 +633,7 @@ class SparsePagedDecoder:
             kv.vo_folded = True
 
         self.graphs, self.full_graph, self._key = None, None, None
+        self._active_valid = False
         self._steps_since_rescore = self.rescore_every  # force rescore on first decode token after prefill!
 
     def _rotary(self, positions: torch.Tensor):
@@ -938,6 +939,7 @@ class SparsePagedDecoder:
                 h = h + (y[0] if isinstance(y, tuple) else y)
             logits = self.model.lm_head(self.model.model.norm(h[:, -1:])).view(1, -1)
         self.kv.pos = start + ids.numel()
+        self._active_valid = False
         self._steps_since_rescore = self.rescore_every  # force fresh Quest selection on next decode token
         return logits
 
@@ -969,6 +971,7 @@ class SparsePagedDecoder:
         hn = self.model.model.norm(h)[0]
         logits = torch.cat([self.model.lm_head(hn[j : j + 1]) for j in range(T)], dim=0)
         self.kv.pos = start + T
+        self._active_valid = False
         self._steps_since_rescore = self.rescore_every
         return logits
 
@@ -1371,6 +1374,7 @@ class SparsePagedDecoder:
             h = hm + self._moe(i)
 
         self.kv.pos = pos + 1
+        self._active_valid = True
         self._steps_since_rescore = 1
         if self.zero_sync:
             self._sync_slot_table()
@@ -1384,7 +1388,12 @@ class SparsePagedDecoder:
         assert pos < self.kv.max_tokens, "context full"
         pid, in_p = pos // self.kv.P, pos % self.kv.P
 
-        need_rescore = (self._steps_since_rescore >= self.rescore_every) or (in_p == 0 and pid > 0)
+        all_pages_fit = pid < (self.kv.max_active - 1)
+        need_rescore = (
+            (not self._active_valid)
+            or (in_p == 0 and pid > 0)
+            or (not all_pages_fit and self._steps_since_rescore >= self.rescore_every)
+        )
         if need_rescore or not self.use_graph:
             return self._next_rescore(token, pos)
 
