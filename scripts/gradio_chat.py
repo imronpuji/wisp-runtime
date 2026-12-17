@@ -128,8 +128,8 @@ def _build_shared_tools_context(target_k: int) -> str:
         '"enum": ["dev", "staging", "prod"]}, "dry_run": {"type": "boolean"}, "timeout_sec": {"type": "integer"}, '
         '"filters": {"type": "array", "items": {"type": "string"}}}, "required": ["workspace", "target_env"]}}\n'
     )
-    # Each block is ~100 tokens -> ~10 blocks per 1K tokens
-    n_blocks = target_k * 10
+    # Each block is ~135 tokens -> ~7.3 blocks per 1K tokens
+    n_blocks = max(1, int(target_k * 7.3))
     header = (
         "You are Qwen3-Coder Enterprise Assistant. Below are the available tool definitions and workspace policies "
         "(shared across all users via WiSP Radix/APC Prefix KV Cache). Answer the user concisely and accurately.\n\n"
@@ -337,6 +337,7 @@ def main():
                     fn=make_loadtest_fn(a.api, a.model_id),
                     inputs=[preset_users, ctx_radio, lt_max_tok, lt_temp, lt_prompt],
                     outputs=[lt_summary, lt_table],
+                    concurrency_limit=8,
                 )
 
             with gr.Tab("💬 1-on-1 Interactive Chat"):

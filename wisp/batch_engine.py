@@ -729,9 +729,9 @@ class ContinuousBatchEngine:
                     key=lambda r: (1 if (now - r.t_submit) > 3.0 else 0, self.kv.peek_prefix_len(r.prompt_ids)),
                     reverse=True,
                 )
-            # Admit pending requests up to max_batch (up to 8 per cycle for fast burst ramp-up)
+            # Admit pending requests up to max_batch (up to 16 warm / 4 cold per cycle)
             admitted = 0
-            while pending and len(active) < self.max_batch and admitted < 8:
+            while pending and len(active) < self.max_batch and admitted < 16:
                 req = pending[0]
                 if not self._prefill_one(req):
                     break  # wait for KV pages
@@ -743,3 +743,4 @@ class ContinuousBatchEngine:
             self.stats["active"] = len(active)
             if active:
                 active = self._decode_step(active)
+                self.stats["active"] = len(active)
