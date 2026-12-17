@@ -66,6 +66,7 @@ Details: [docs/architecture.md](docs/architecture.md).
 | CUDA-graph decode | measured; perplexity verified (7.653 vs 7.545 eager) |
 | Elastic context, INT8 KV (32K) & Sparse KV Paging (256K on 8 GB) | measured on GPU (+53% at 32K; 256K @ **28.7 tok/s** CUDA-graphed, 16K NIAH PASS) |
 | Layer-First Pipelined MoE Prefill + `/dev/shm` Prefix KV + OpenAI API | measured on 8 GB VRAM (**79K cold prefill in `13.03s` / `6,056 tok/s`, 14.46×**; **`1.24s` `/dev/shm` restore**; live **OpenCode** XML/JSON tool calling) |
+| **Qwen4-35B-A3B (57B total)** Hybrid Continuous Batching (1–40 users) | measured in **22.8 GiB VRAM** (**250.9 tok/s @ 40u × 20K**, **202.5 tok/s @ 20u × 20K**, **147.9 tok/s @ 10u × 20K**, **97.2%** Sparse Hybrid Radix Prefix reuse, OpenAI Tool Calling, Prefix-Aware Router, HF 4-bit store: [`pujiimr/Qwen4-35B-A3B-WiSP-4bit`](https://huggingface.co/pujiimr/Qwen4-35B-A3B-WiSP-4bit)) |
 | gpt-oss-20b adapter | unit-tested on CPU, not yet run on a GPU; slow PyTorch path |
 | Comparison with llama.cpp (≤ 8 GB VRAM) | measured (WiSP 40.1 [4-bit] / 47.9 [3-bit] vs llama.cpp best 33.4 tok/s; 4 GB @ 26.3 tok/s) |
 

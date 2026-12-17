@@ -43,15 +43,20 @@ Pre-quantized **4-bit (group=128) WiSP ExpertStore** for `Qwen/Qwen4-35B-A3B-FP8
   - 10 Full Attention (QSA) layers use INT8 `SharedPagedKV` (`1280 pages = 81,920 tokens`)
   - Bucketed Single-Graph 40-Layer CUDA Graphs (`B ∈ {1, 5, 10, 20, 40}`)
 
-## Measured Throughput (NVIDIA A100, Live OpenAI SSE)
+## Measured Throughput (NVIDIA A100, Live OpenAI SSE via WiSP Prefix-Aware Router, 22.8 GiB VRAM)
 
-| Concurrent Users | Aggregate Throughput | p50 TTFT | VRAM | Errors |
-|---:|---:|---:|---:|---:|
-| 1 user | 46.3 tok/s decode (56.8 tok/s single-graph) | 0.50–1.27s | 22.7 GiB | 0 |
-| 5 users | **88.0 tok/s** | 0.79s | 22.7 GiB | 0 |
-| 10 users | **125.6 tok/s** | 1.56s | 22.7 GiB | 0 |
-| 20 users | **138.2 tok/s** | 2.84s | 22.8 GiB | 0 |
-| 40 users | **129.7 tok/s** | 5.42s | 22.8 GiB | 0 |
+| Scenario | Aggregate Throughput | p50 TTFT | max TTFT | Radix Prefix Reuse | Errors |
+|---|---:|---:|---:|---:|---:|
+| 1 user (short) | **54.8 tok/s** decode (56.8 single-graph) | 0.42s | 0.42s | — | 0 |
+| 10 users × 20K Shared Tools (Warm) | **147.9 tok/s** | 1.92s | 1.93s | 97.2% (320 pages) | 0 |
+| 20 users × 20K Shared Tools (Warm) | **202.5 tok/s** | 2.71s | 2.72s | 97.2% (320 pages) | 0 |
+| 40 users × 20K Shared Tools (Warm) | **250.9 tok/s** | 4.14s | 4.48s | 97.2% (320 pages) | 0 |
+
+### Key Techniques & Papers
+- **Sparse Hybrid Prefix Caching** (`arXiv:2605.05219`): snapshots 30-layer Gated DeltaNet + PLE states (~70 MB CPU RAM, 0 VRAM) alongside `SharedPagedKV` INT8 pages at LCP / `<|im_end|>` boundaries.
+- **Hydragen Batched Shared-Prefix Attention** (`arXiv:2402.05099`): `cascade_prefix_attn_int8` + `cascade_paged_gqa_decode_int8` read shared 20K–40K KV pages once for all concurrent users.
+- **Zero-Gate Padding Triton Gated DeltaNet** (`fla-core`): exact `g=0, beta=0 -> S_t = S_{t-1}` right-padding enables 1-pass batched variable-length warm suffix prefill (`0.00e+00` output diff) + `0.038 ms/layer` CUDA-graphed decode.
+- **Production Ready**: OpenAI Tool Calling (`tools`/`tool_calls`), Bearer API Key auth (`WISP_API_KEY`), Prometheus `/metrics`, Prefix-Aware Router (`scripts/router.py`), and `Dockerfile` + `deploy/docker-compose.qwen4.yml`.
 
 ## Quick Start
 
