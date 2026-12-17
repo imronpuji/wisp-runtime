@@ -119,8 +119,8 @@ def main():
         title="⚡ WiSP Runtime — Qwen3-Coder-30B-A3B (8 GB VRAM, Zero-Sync + SAW-INT4 128K)",
         description="Connected to local WiSP OpenAI API server with Zero-Sync Single-Graph 48L Decode, Fused QKV INT8, Offline Hadamard V/O Fold & Split-KV FlashDecoding.",
         additional_inputs=[
-            gr.Slider(64, 4096, value=512, step=64, label="Max Tokens"),
-            gr.Slider(0.0, 1.2, value=0.2, step=0.05, label="Temperature"),
+            gr.Slider(64, 4096, value=1024, step=64, label="Max Tokens"),
+            gr.Slider(0.0, 1.2, value=0.6, step=0.05, label="Temperature"),
             gr.Textbox(
                 value="You are Qwen3-Coder running on WiSP Runtime (8 GB VRAM). Be helpful and concise.",
                 label="System Prompt",

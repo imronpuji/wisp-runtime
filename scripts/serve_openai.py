@@ -57,12 +57,25 @@ XML_FUNC_RE = re.compile(r"<function=([^\s>]+)>(.*?)</function>", re.DOTALL)
 XML_PARAM_RE = re.compile(r"<parameter=([^\s>]+)>(.*?)</parameter>", re.DOTALL)
 
 
-def sample(logits, temp, top_p=0.95, top_k=40):
+def sample(logits, temp, top_p=0.8, top_k=20, rep_penalty=1.05, recent_ids=None):
+    logits_f = logits.float().clone()
+    if rep_penalty > 1.0 and recent_ids:
+        seen = torch.tensor(list(set(recent_ids[-128:])), dtype=torch.long, device=logits_f.device)
+        scores = logits_f.index_select(-1, seen)
+        scores = torch.where(scores > 0, scores / rep_penalty, scores * rep_penalty)
+        logits_f.index_copy_(-1, seen, scores)
     if temp <= 0:
-        return logits.argmax(-1)
-    p = torch.softmax(logits.float() / temp, -1)
-    top, idx = p.topk(min(top_k, p.shape[-1]), -1)
-    return idx.gather(-1, torch.multinomial(top / top.sum(-1, keepdim=True), 1)).squeeze(-1)
+        return logits_f.argmax(-1)
+    logits_f = logits_f / temp
+    k = min(top_k, logits_f.shape[-1])
+    top_v, top_i = logits_f.topk(k, dim=-1)
+    probs = torch.softmax(top_v, dim=-1)
+    if 0.0 < top_p < 1.0:
+        cdf = torch.cumsum(probs, dim=-1)
+        mask = (cdf - probs) > top_p
+        probs = probs.masked_fill(mask, 0.0)
+        probs = probs / probs.sum(dim=-1, keepdim=True).clamp_min(1e-9)
+    return top_i.gather(-1, torch.multinomial(probs, 1)).squeeze(-1)
 
 
 def normalize_messages(messages):
@@ -416,7 +429,10 @@ async def chat_completions(request: Request):
     stream = bool(body.get("stream", False))
     max_new = int(body.get("max_tokens") or body.get("max_completion_tokens") or 1024)
     max_new = max(1, min(max_new, 4096))
-    temp = float(body.get("temperature", 0.2))
+    temp = float(body.get("temperature", 0.6))
+    top_p = float(body.get("top_p", 0.8))
+    top_k = int(body.get("top_k", 20))
+    rep_penalty = float(body.get("repetition_penalty", 1.05))
     req_id = f"chatcmpl-{uuid.uuid4().hex[:16]}"
     created = int(time.time())
     model_id = body.get("model") or STATE["model_id"]
@@ -432,15 +448,17 @@ async def chat_completions(request: Request):
                     tag = "non-stream AUX" if is_aux else "non-stream"
                     print(f"[openai] START ({tag}) prompt={len(ids)} new={len(ids)-reuse} reused={reuse}", flush=True)
                     logits = dec.prefill(torch.tensor(ids[reuse:], dtype=torch.long), start=reuse, chunk=2048)
-                    nxt = sample(logits, temp)
                     out_ids = []
+                    nxt = sample(logits, temp, top_p=top_p, top_k=top_k, rep_penalty=rep_penalty, recent_ids=out_ids)
                     for step in range(max_new):
                         tid = nxt.item()
                         if tid in stop:
                             break
                         out_ids.append(tid)
                         if step < max_new - 1:
-                            nxt = sample(dec.next(nxt), temp)
+                            nxt = sample(
+                                dec.next(nxt), temp, top_p=top_p, top_k=top_k, rep_penalty=rep_penalty, recent_ids=out_ids
+                            )
                     torch.cuda.synchronize()
                 if not is_aux:
                     STATE["cached_ids"] = ids + out_ids
@@ -493,7 +511,7 @@ async def chat_completions(request: Request):
                 try:
                     with torch.no_grad():
                         logits = dec.prefill(torch.tensor(ids[reuse:], dtype=torch.long), start=reuse, chunk=2048)
-                        nxt = sample(logits, temp)
+                        nxt = sample(logits, temp, top_p=top_p, top_k=top_k, rep_penalty=rep_penalty)
                         torch.cuda.synchronize()
                         t0 = time.perf_counter()
                         # Initial role chunk
@@ -536,7 +554,14 @@ async def chat_completions(request: Request):
                             else:
                                 out_ids.append(tid)
                                 if len(out_ids) < max_new:
-                                    nxt = sample(dec.next(nxt), temp)
+                                    nxt = sample(
+                                        dec.next(nxt),
+                                        temp,
+                                        top_p=top_p,
+                                        top_k=top_k,
+                                        rep_penalty=rep_penalty,
+                                        recent_ids=out_ids,
+                                    )
                             s = tok.decode(out_ids, skip_special_tokens=True)
                             if "<tool_call>" in s or "<function=" in s:
                                 buffering_tool = True
@@ -654,8 +679,9 @@ def main():
     ap.add_argument("--max-ctx", type=int, default=131072)
     ap.add_argument("--rescore-every", type=int, default=8)
     ap.add_argument("--kv-bits", type=int, default=4, choices=(4, 8), help="KV cache precision: 4 (SAW-INT4 + FOSCAR) or 8 (INT8)")
-    ap.add_argument("--kascade-stride", type=int, default=4, help="Kascade cross-layer anchor reuse stride (1=every layer)")
-    ap.add_argument("--zero-sync", action=argparse.BooleanOptionalAction, default=True, help="Zero-Sync single-graph 48L decode (default ON)")
+    ap.add_argument("--kascade-stride", type=int, default=1, help="Kascade cross-layer anchor reuse stride (1=exact every layer)")
+    ap.add_argument("--zero-sync", action=argparse.BooleanOptionalAction, default=False, help="Zero-Sync single-graph 48L decode (opt-in for max speed)")
+    ap.add_argument("--exact", action=argparse.BooleanOptionalAction, default=False, help="100% exact MoE routing (disable CAM-Sub/CAM-Skip)")
     ap.add_argument("--max-admit", type=int, default=32, help="Max missed experts admitted async per token in zero-sync mode")
     ap.add_argument("--spec-draft", type=int, default=0, help="Experimental SuffixDecoding max draft tokens (0 disables; default 0 for 128-expert MoE)")
     ap.add_argument("--port", type=int, default=8001)
@@ -696,8 +722,8 @@ def main():
         kv,
         use_graph=True,
         rescore_every=a.rescore_every,
-        miss_skip_thresh=0.10,
-        sub_ratio=0.65,
+        miss_skip_thresh=0.0 if a.exact else 0.10,
+        sub_ratio=0.0 if a.exact else 0.65,
         zero_sync=a.zero_sync,
         max_admit_per_tok=a.max_admit,
     )
