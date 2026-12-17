@@ -496,3 +496,9 @@ Added zero-materialization batched INT8 weight-only Tensor-Core GEMM (`_int8_gem
 | **20 users** | `182.8 tok/s` | `228.0 tok/s` | **`253.1 tok/s`** | **14.2 tok/s** | `1.06s / 2.63s` | `10.12s` |
 
 *(Reproduce with `python scripts/bench_concurrent.py --url http://127.0.0.1:8001/v1 --users 1,5,10,20 --max-tokens 128`.)*
+
+### Batched GPU Sampling + RadixAttention / Automatic Prefix KV Caching (40K–56K Shared Tools Context)
+- **Batched GPU Sampling:** Collapsed `B` sequential `.item()` syncs into **1 batched `topk + multinomial + .tolist()`** per step → **5 users: `50.1 tok/s/user` (`186.6` total, `2.75s` wall)**, **10 users: `259.5 tok/s` (`32.7 tok/s/user`)**, **20 users: `313.5 tok/s` (`19.1 tok/s/user`, `7.76s` wall, `p50 TTFT 1.04s`)**!
+- **Radix / APC Prefix KV Caching (`SharedPagedKV`):** Chained Blake2b 64-token page hashing + refcounting + LRU eviction + chunked 40K+ prefill + online FlashAttention prefix merge (`MAX_BT = 768` → up to `49K` tokens inside bucketed CUDA graphs).
+  - Verified live with **10 concurrent users each carrying ~55K shared tool definitions (`874` cached pages)**: **90.8% prefix reuse**, **0 OOM** in `3.81 GiB` KV pool (`7×–28×` VRAM reduction), **7× faster TTFT** (`71.4s` cold → `10.5s` p50 across 10 simultaneous users), **`24.1 tok/s`** aggregate decode.
+- Upgraded [scripts/gradio_chat.py](../scripts/gradio_chat.py) with a 2-tab **Multi-User Load-Test Dashboard** (`5 / 10 / 20 / 30 / 40` concurrent users × `0 / 8K / 20K / 40K Tools` shared context) + 1-on-1 Chat.

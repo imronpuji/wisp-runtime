@@ -117,14 +117,39 @@ def make_chat_fn(api_base: str, model_id: str):
     return respond
 
 
+def _build_shared_tools_context(target_k: int) -> str:
+    """Build a realistic shared system prompt + JSON tool schemas (~target_k * 1000 tokens)."""
+    if target_k <= 0:
+        return ""
+    tool_block = (
+        '{"name": "tool_%03d", "description": "Execute enterprise workflow operation #%03d against the production '
+        'database, code repository, CI pipeline, or Kubernetes cluster with strict schema validation and audit logging.", '
+        '"parameters": {"type": "object", "properties": {"workspace": {"type": "string"}, "target_env": {"type": "string", '
+        '"enum": ["dev", "staging", "prod"]}, "dry_run": {"type": "boolean"}, "timeout_sec": {"type": "integer"}, '
+        '"filters": {"type": "array", "items": {"type": "string"}}}, "required": ["workspace", "target_env"]}}\n'
+    )
+    # Each block is ~100 tokens -> ~10 blocks per 1K tokens
+    n_blocks = target_k * 10
+    header = (
+        "You are Qwen3-Coder Enterprise Assistant. Below are the available tool definitions and workspace policies "
+        "(shared across all users via WiSP Radix/APC Prefix KV Cache). Answer the user concisely and accurately.\n\n"
+        "<tools>\n"
+    )
+    body = "".join(tool_block % (i, i) for i in range(n_blocks))
+    return header + body + "</tools>"
+
+
 def make_loadtest_fn(api_base: str, model_id: str):
     url = f"{api_base.rstrip('/')}/chat/completions"
+    health_url = f"{api_base.rstrip('/')[:-3] if api_base.rstrip('/').endswith('/v1') else api_base.rstrip('/')}/health"
 
-    def run_loadtest(n_users, max_tokens, temperature, custom_prompt):
+    def run_loadtest(n_users, ctx_label, max_tokens, temperature, custom_prompt):
         n_users = int(n_users)
         max_tokens = int(max_tokens)
         temperature = float(temperature)
         use_custom = (custom_prompt or "").strip()
+        ctx_k = {"0 (Normal)": 0, "8K Tools": 8, "20K Tools": 20, "40K Tools": 40}.get(ctx_label, 0)
+        shared_sys = _build_shared_tools_context(ctx_k)
 
         states = [
             {
@@ -144,10 +169,14 @@ def make_loadtest_fn(api_base: str, model_id: str):
 
         def worker(idx: int):
             prompt = use_custom if use_custom else SAMPLE_PROMPTS[idx % len(SAMPLE_PROMPTS)]
+            msgs = []
+            if shared_sys:
+                msgs.append({"role": "system", "content": shared_sys})
+            msgs.append({"role": "user", "content": prompt})
             payload = json.dumps(
                 {
                     "model": model_id,
-                    "messages": [{"role": "user", "content": prompt}],
+                    "messages": msgs,
                     "max_tokens": max_tokens,
                     "temperature": temperature,
                     "stream": True,
@@ -223,14 +252,23 @@ def make_loadtest_fn(api_base: str, model_id: str):
             p50_ttft = statistics.median(ttfts) if ttfts else 0.0
             p95_ttft = ttfts[int(0.95 * (len(ttfts) - 1))] if ttfts else 0.0
 
+            prefix_info = ""
+            try:
+                with urllib.request.urlopen(health_url, timeout=2) as hr:
+                    hd = json.loads(hr.read())
+                    prefix_info = f"`{hd.get('prefix_cached_pages', 0)}` pages (`{hd.get('prefix_reuse_pct', 0)}%` reused)"
+            except Exception:
+                prefix_info = "-"
+
             badge = "✅ **SELESAI**" if final else f"⚡ **RUNNING ({done_cnt}/{n_users} done, {stream_cnt} streaming)**"
             summary = (
                 f"### {badge}\n\n"
                 f"| Metric | Value |\n|---|---|\n"
-                f"| **Concurrent Users** | `{n_users}` |\n"
+                f"| **Concurrent Users / Shared Context** | `{n_users}` users · `{ctx_label}` |\n"
                 f"| **Aggregate Throughput** | **`{agg_tps:.1f} tok/s`** |\n"
                 f"| **Median Speed / User** | **`{med_tps:.1f} tok/s`** |\n"
                 f"| **TTFT (p50 / p95)** | `{p50_ttft:.2f}s` / `{p95_ttft:.2f}s` |\n"
+                f"| **Radix Prefix KV Cache** | {prefix_info} |\n"
                 f"| **Total Tokens / Wall Time** | `{tot_toks:,} tok` in `{elapsed:.2f}s` |\n"
             )
             rows = [
@@ -275,6 +313,12 @@ def main():
                         value=10,
                         label="Jumlah Concurrent Users",
                     )
+                    ctx_radio = gr.Radio(
+                        choices=["0 (Normal)", "8K Tools", "20K Tools", "40K Tools"],
+                        value="0 (Normal)",
+                        label="Shared System/Tools Context (Radix Prefix Cache)",
+                    )
+                with gr.Row():
                     lt_max_tok = gr.Slider(64, 512, value=128, step=32, label="Max Tokens / User")
                     lt_temp = gr.Slider(0.0, 1.0, value=0.6, step=0.1, label="Temperature")
                 lt_prompt = gr.Textbox(
@@ -291,7 +335,7 @@ def main():
                 )
                 run_btn.click(
                     fn=make_loadtest_fn(a.api, a.model_id),
-                    inputs=[preset_users, lt_max_tok, lt_temp, lt_prompt],
+                    inputs=[preset_users, ctx_radio, lt_max_tok, lt_temp, lt_prompt],
                     outputs=[lt_summary, lt_table],
                 )
 

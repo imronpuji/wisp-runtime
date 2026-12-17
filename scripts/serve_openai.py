@@ -286,6 +286,7 @@ def list_models():
 def health():
     eng = STATE.get("batch_engine")
     if eng is not None:
+        tot_p = max(1, eng.stats["prefix_total_prompt_tokens"])
         return {
             "status": "ok",
             "mode": "continuous_batch",
@@ -293,6 +294,8 @@ def health():
             "max_batch": eng.max_batch,
             "active_users": eng.stats["active"],
             "free_kv_pages": eng.kv.num_free(),
+            "prefix_cached_pages": eng.kv.num_cached_pages(),
+            "prefix_reuse_pct": round(eng.stats["prefix_reused_tokens"] / tot_p * 100.0, 1),
             "total_tokens": eng.stats["tokens"],
         }
     return {"status": "ok", "mode": "single_user", "model": STATE["model_id"], "max_ctx": STATE["max_ctx"], "kv_pos": STATE["kv"].pos}

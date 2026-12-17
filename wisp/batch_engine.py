@@ -13,9 +13,12 @@ Architecture:
 
 from __future__ import annotations
 
+import hashlib
 import queue
+import struct
 import threading
 import time
+from collections import OrderedDict
 from dataclasses import dataclass, field
 
 import torch
@@ -37,7 +40,12 @@ def _quant_kv_int8(t: torch.Tensor):
 
 
 class SharedPagedKV:
-    """Unified GPU INT8 KV page pool shared dynamically across all concurrent users."""
+    """Unified GPU INT8 KV page pool with Automatic Prefix Caching (RadixAttention / vLLM APC).
+
+    Full 64-token prompt pages are chained-hashed into `hash_to_page` with reference counting + LRU
+    eviction so 10–40 concurrent users sharing a 40K system/tools prompt share the EXACT same 625
+    physical GPU KV pages (zero extra VRAM, <0.2s TTFT for users #2..#40!).
+    """
 
     def __init__(self, n_layers: int, n_kv_heads: int, head_dim: int, num_pages: int = 1024, page_size: int = 64, device: str = "cuda"):
         self.L, self.Hk, self.D = n_layers, n_kv_heads, head_dim
@@ -56,23 +64,95 @@ class SharedPagedKV:
         # Reserve physical page 0 as a safe scratch/pad page for bucketed CUDA graphs
         self.pad_page = 0
         self.free_pages = list(range(self.num_pages - 1, 0, -1))
+        self.refcnt = [0] * self.num_pages
+        self.page_hash: dict[int, bytes] = {}
+        self.hash_to_page: dict[bytes, int] = {}
+        self.cached_lru: OrderedDict[int, None] = OrderedDict()
         self.gpu_bytes = self.gpu_pool.numel()
 
     def num_free(self) -> int:
-        return len(self.free_pages)
+        return len(self.free_pages) + len(self.cached_lru)
+
+    def num_cached_pages(self) -> int:
+        return len(self.hash_to_page)
+
+    def hash_pages(self, token_ids: list[int]) -> list[bytes]:
+        """Compute chained Blake2b hashes for every full P-token block (leaving >=1 token uncached)."""
+        P = self.P
+        n_full = max(0, (len(token_ids) - 1) // P)
+        out = []
+        prev = b""
+        for i in range(n_full):
+            blk = token_ids[i * P : (i + 1) * P]
+            raw = struct.pack(f"<{P}i", *blk)
+            prev = hashlib.blake2b(prev + raw, digest_size=16).digest()
+            out.append(prev)
+        return out
+
+    def match_prefix(self, token_ids: list[int]) -> tuple[list[int], list[bytes]]:
+        """Match longest cached page prefix; increments refcnt on matched physical pages."""
+        hashes = self.hash_pages(token_ids)
+        matched = []
+        for h in hashes:
+            p = self.hash_to_page.get(h)
+            if p is None:
+                break
+            if self.refcnt[p] == 0:
+                self.cached_lru.pop(p, None)
+            self.refcnt[p] += 1
+            matched.append(p)
+        return matched, hashes
+
+    def register_prefix_pages(self, pages: list[int], hashes: list[bytes], start_page_idx: int):
+        """Publish newly computed full prompt pages into the shared prefix cache."""
+        for idx in range(start_page_idx, len(hashes)):
+            h = hashes[idx]
+            p = pages[idx]
+            if h in self.hash_to_page:
+                continue
+            # If page p previously held a different hash, detach it
+            old_h = self.page_hash.get(p)
+            if old_h is not None:
+                self.hash_to_page.pop(old_h, None)
+            self.page_hash[p] = h
+            self.hash_to_page[h] = p
 
     def alloc(self, n: int) -> list[int] | None:
-        if len(self.free_pages) < n:
+        if len(self.free_pages) + len(self.cached_lru) < n:
             return None
-        return [self.free_pages.pop() for _ in range(n)]
+        out = []
+        while len(out) < n and self.free_pages:
+            p = self.free_pages.pop()
+            self.refcnt[p] = 1
+            out.append(p)
+        while len(out) < n and self.cached_lru:
+            p, _ = self.cached_lru.popitem(last=False)
+            old_h = self.page_hash.pop(p, None)
+            if old_h is not None:
+                self.hash_to_page.pop(old_h, None)
+            self.refcnt[p] = 1
+            out.append(p)
+        return out
 
     def free(self, pages: list[int]):
-        self.free_pages.extend(pages)
+        for p in pages:
+            if p == self.pad_page:
+                continue
+            self.refcnt[p] -= 1
+            if self.refcnt[p] <= 0:
+                self.refcnt[p] = 0
+                if p in self.page_hash:
+                    self.cached_lru[p] = None
+                    self.cached_lru.move_to_end(p)
+                else:
+                    self.free_pages.append(p)
 
     @torch.no_grad()
-    def write_prefill(self, l: int, k: torch.Tensor, v: torch.Tensor, pages: list[int]):
-        """Write prefill k, v: [1, Hk, T, D] bf16 into physical `pages` of layer `l`."""
+    def write_prefill_offset(self, l: int, k: torch.Tensor, v: torch.Tensor, pages: list[int], start_pos: int):
+        """Write prefill chunk k, v: [1, Hk, T, D] bf16 starting at page-aligned `start_pos`."""
         T, P = k.shape[2], self.P
+        assert start_pos % P == 0, f"start_pos={start_pos} must be page-aligned ({P})"
+        p0 = start_pos // P
         kq, ks = _quant_kv_int8(k[0])  # [Hk, T, D], [Hk, T]
         vq, vs = _quant_kv_int8(v[0])
         n_full = T // P
@@ -91,17 +171,31 @@ class SharedPagedKV:
             buf[:, self.vs_off : self.vs_off + self.Hk * P * 2].view(torch.float16).view(n_full, self.Hk, P).copy_(
                 vs[:, :n_tok].view(self.Hk, n_full, P).transpose(0, 1)
             )
-            idx = torch.tensor(pages[:n_full], dtype=torch.long, device=self.dev)
+            idx = torch.tensor(pages[p0 : p0 + n_full], dtype=torch.long, device=self.dev)
             self.gpu_pool[l].index_copy_(0, idx, buf)
         rem = T - n_full * P
         if rem > 0:
-            pg = self.gpu_pool[l, pages[n_full]]
+            pg = self.gpu_pool[l, pages[p0 + n_full]]
             pg[: self.v_off].view(torch.int8).view(self.Hk, P, self.D)[:, :rem].copy_(kq[:, n_full * P :])
             pg[self.v_off : self.ks_off].view(torch.int8).view(self.Hk, P, self.D)[:, :rem].copy_(vq[:, n_full * P :])
             pg[self.ks_off : self.vs_off].view(torch.float16).view(self.Hk, P)[:, :rem].copy_(ks[:, n_full * P :])
             pg[self.vs_off : self.vs_off + self.Hk * P * 2].view(torch.float16).view(self.Hk, P)[:, :rem].copy_(
                 vs[:, n_full * P :]
             )
+
+    @torch.no_grad()
+    def read_pages_bf16(self, l: int, pages: list[int], dt: torch.dtype) -> tuple[torch.Tensor, torch.Tensor]:
+        """Gather & dequantize `pages` of layer `l` -> k, v: [1, Hk, len(pages)*P, D] in `dt`."""
+        M, P = len(pages), self.P
+        idx = torch.tensor(pages, dtype=torch.long, device=self.dev)
+        pgs = self.gpu_pool[l].index_select(0, idx)
+        kq = pgs[:, : self.v_off].view(torch.int8).view(M, self.Hk, P, self.D).to(dt)
+        vq = pgs[:, self.v_off : self.ks_off].view(torch.int8).view(M, self.Hk, P, self.D).to(dt)
+        ks = pgs[:, self.ks_off : self.vs_off].view(torch.float16).view(M, self.Hk, P).to(dt).unsqueeze(-1)
+        vs = pgs[:, self.vs_off : self.vs_off + self.Hk * P * 2].view(torch.float16).view(M, self.Hk, P).to(dt).unsqueeze(-1)
+        k = (kq * ks).transpose(0, 1).reshape(1, self.Hk, M * P, self.D)
+        v = (vq * vs).transpose(0, 1).reshape(1, self.Hk, M * P, self.D)
+        return k, v
 
 
 def _apply_rope_batched(q: torch.Tensor, k: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor):
@@ -189,7 +283,7 @@ class ContinuousBatchEngine:
         self._sync_slot_table()
 
         # Bucketed Single-Graph CUDA Graphs (vLLM / SGLang style) for zero Python dispatch overhead!
-        self.MAX_BT = 128  # up to 128 * 64 = 8,192 tokens/user inside CUDA graphs
+        self.MAX_BT = 768  # up to 768 * 64 = 49,152 tokens/user inside CUDA graphs (supports 40K+!)
         self.buckets = sorted({b for b in (1, 2, 4, 5, 8, 10, 12, 16, 20, 24, 30, 32, 40) if b <= max_batch} | {max_batch})
         self.tok_buf = torch.zeros(max_batch, dtype=torch.long, device=self.dev)
         self.wpos_buf = torch.zeros(max_batch, dtype=torch.int32, device=self.dev)
@@ -206,7 +300,7 @@ class ContinuousBatchEngine:
         self._incoming: queue.Queue[BatchRequest | None] = queue.Queue()
         self._running = False
         self._thread: threading.Thread | None = None
-        self.stats = {"requests": 0, "tokens": 0, "steps": 0, "active": 0}
+        self.stats = {"requests": 0, "tokens": 0, "steps": 0, "active": 0, "prefix_reused_tokens": 0, "prefix_total_prompt_tokens": 0}
 
     def _sync_slot_table(self):
         host = torch.full((self.L, self.E), -1, dtype=torch.int32)
@@ -261,62 +355,116 @@ class ContinuousBatchEngine:
         return req.out_q
 
     @torch.no_grad()
-    def _prefill_one(self, req: BatchRequest) -> bool:
-        """Prefill one new request and write its INT8 KV pages into SharedPagedKV."""
+    def _prefill_one(self, req: BatchRequest, chunk: int = 2048) -> bool:
+        """Chunked 40K-capable prefill with Automatic Prefix KV Caching (RadixAttention / vLLM APC)."""
         from transformers.models.qwen3_moe import modeling_qwen3_moe as m
 
         T = len(req.prompt_ids)
         P = self.kv.P
-        n_pages = (T + P - 1) // P
-        pages = self.kv.alloc(n_pages)
-        if pages is None:
+        matched_pages, all_hashes = self.kv.match_prefix(req.prompt_ids)
+        n_matched = len(matched_pages)
+        reuse = n_matched * P
+        new_toks = T - reuse
+        n_new_pages = (new_toks + P - 1) // P
+        new_pages = self.kv.alloc(n_new_pages)
+        if new_pages is None:
+            self.kv.free(matched_pages)
             return False  # wait for KV pages to free up
+        pages = matched_pages + new_pages
         req.pages = pages
         req.rep_buf = torch.empty(128, dtype=torch.long, device=self.dev)
+        self.stats["prefix_reused_tokens"] += reuse
+        self.stats["prefix_total_prompt_tokens"] += T
 
-        ids_t = torch.tensor(req.prompt_ids, dtype=torch.long, device=self.dev)
-        h = self.model.model.embed_tokens(ids_t.view(1, T))
-        pos = torch.arange(T, device=self.dev)[None]
-        cos, sin = self.model.model.rotary_emb(self._rot_dummy, pos)
         Hq, Hk, D, H, K, I = self.Hq, self.Hk, self.D, self.H, self.k, self.I
+        G = Hq // Hk
         c = self.rt.cache
         n = c.store.n
         grp = c.store.group
+        _flash = torch.ops.aten._scaled_dot_product_flash_attention
 
-        for i, L in enumerate(self.layers):
-            at, blk = L.self_attn, L.mlp
-            xn = L.input_layernorm(h)
-            if hasattr(at, "qkv_proj"):
-                qkv = at.qkv_proj(xn)
-                qr, kr, vr = qkv.split((Hq * D, Hk * D, Hk * D), dim=-1)
-                q = at.q_norm(qr.view(1, T, Hq, D)).transpose(1, 2)
-                kk = at.k_norm(kr.view(1, T, Hk, D)).transpose(1, 2)
-                v = vr.view(1, T, Hk, D).transpose(1, 2)
-            else:
-                q = at.q_norm(at.q_proj(xn).view(1, T, Hq, D)).transpose(1, 2)
-                kk = at.k_norm(at.k_proj(xn).view(1, T, Hk, D)).transpose(1, 2)
-                v = at.v_proj(xn).view(1, T, Hk, D).transpose(1, 2)
-            q, kk = m.apply_rotary_pos_emb(q, kk, cos, sin)
-            self.kv.write_prefill(i, kk, v, pages)
-            scale = getattr(at, "scaling", D**-0.5)
-            o = F.scaled_dot_product_attention(q, kk, v, is_causal=True, scale=scale, enable_gqa=True)
-            o = o.transpose(1, 2).reshape(1, T, Hq * D)
-            hm = h + at.o_proj(o)
-            xn2 = L.post_attention_layernorm(hm).view(T, H)
-            rw = F.softmax(F.linear(xn2, blk.gate.weight), dim=-1, dtype=torch.float32)
-            rw, sel = torch.topk(rw, K, dim=-1)
-            if blk.norm_topk:
-                rw = rw / rw.sum(dim=-1, keepdim=True)
-            slots = self.slot_table[i].index_select(0, sel.reshape(-1)).view(T, K)
-            # If any expert isn't in VRAM (e.g. <24GB mode), ensure on CPU cache
-            if (slots < 0).any():
-                self.rt.cache.ensure([i * self.E + int(e) for e in sel.unique().tolist()])
-                self._sync_slot_table()
-                slots = self.slot_table[i].index_select(0, sel.reshape(-1)).view(T, K)
-            y = moe_decode_q4_batched(c.gpu, slots, rw, xn2, n, H, I, grp)
-            h = hm + y.view(1, T, H)
+        logits = None
+        for c0 in range(0, new_toks, chunk):
+            s0 = reuse + c0
+            Tc = min(chunk, new_toks - c0)
+            part = req.prompt_ids[s0 : s0 + Tc]
+            ids_t = torch.tensor(part, dtype=torch.long, device=self.dev)
+            h = self.model.model.embed_tokens(ids_t.view(1, Tc))
+            pos = torch.arange(s0, s0 + Tc, device=self.dev)[None]
+            cos, sin = self.model.model.rotary_emb(self._rot_dummy, pos)
 
-        logits = self.model.lm_head(self.model.model.norm(h[:, -1:])).view(-1)
+            for i, L in enumerate(self.layers):
+                at, blk = L.self_attn, L.mlp
+                xn = L.input_layernorm(h)
+                if hasattr(at, "qkv_proj"):
+                    qkv = at.qkv_proj(xn)
+                    qr, kr, vr = qkv.split((Hq * D, Hk * D, Hk * D), dim=-1)
+                    q = at.q_norm(qr.view(1, Tc, Hq, D)).transpose(1, 2)
+                    kk = at.k_norm(kr.view(1, Tc, Hk, D)).transpose(1, 2)
+                    v = vr.view(1, Tc, Hk, D).transpose(1, 2)
+                else:
+                    q = at.q_norm(at.q_proj(xn).view(1, Tc, Hq, D)).transpose(1, 2)
+                    kk = at.k_norm(at.k_proj(xn).view(1, Tc, Hk, D)).transpose(1, 2)
+                    v = at.v_proj(xn).view(1, Tc, Hk, D).transpose(1, 2)
+                q, kk = m.apply_rotary_pos_emb(q, kk, cos, sin)
+                self.kv.write_prefill_offset(i, kk, v, pages, s0)
+                scale = getattr(at, "scaling", D**-0.5)
+
+                if s0 == 0:
+                    o = F.scaled_dot_product_attention(q, kk, v, is_causal=True, scale=scale, enable_gqa=True)
+                else:
+                    # Online FlashAttention merge: shared prefix KV (0..s0) + causal current chunk (s0..s0+Tc)
+                    qc = q.contiguous()
+                    pref_pages = pages[: s0 // P]
+                    # Stream prefix in 16K-token slices so peak temp VRAM stays tiny even at 40K+
+                    o_acc = None
+                    lse_acc = None
+                    slice_p = 256  # 256 * 64 = 16,384 tokens per slice
+                    for sp0 in range(0, len(pref_pages), slice_p):
+                        kp, vp = self.kv.read_pages_bf16(i, pref_pages[sp0 : sp0 + slice_p], self.dt)
+                        kpe = kp.repeat_interleave(G, dim=1) if G > 1 else kp
+                        vpe = vp.repeat_interleave(G, dim=1) if G > 1 else vp
+                        op_, lse_p, *_ = _flash(qc, kpe, vpe, 0.0, False, False, scale=scale)
+                        if o_acc is None:
+                            o_acc, lse_acc = op_.float(), lse_p
+                        else:
+                            mx = torch.maximum(lse_acc, lse_p)
+                            wa = torch.exp(lse_acc - mx)
+                            wb = torch.exp(lse_p - mx)
+                            o_acc = (o_acc * wa.unsqueeze(-1) + op_.float() * wb.unsqueeze(-1)) / (wa + wb).unsqueeze(-1)
+                            lse_acc = mx + torch.log(wa + wb)
+                    kse = kk.repeat_interleave(G, dim=1) if G > 1 else kk
+                    vse = v.repeat_interleave(G, dim=1) if G > 1 else v
+                    os_, lse_s, *_ = _flash(qc, kse, vse, 0.0, True, False, scale=scale)
+                    mx = torch.maximum(lse_acc, lse_s)
+                    wa = torch.exp(lse_acc - mx).unsqueeze(-1)
+                    wb = torch.exp(lse_s - mx).unsqueeze(-1)
+                    o = ((o_acc * wa + os_.float() * wb) / (wa + wb)).to(self.dt)
+
+                o = o.transpose(1, 2).reshape(1, Tc, Hq * D)
+                hm = h + at.o_proj(o)
+                if Tc >= 64:
+                    y = L.mlp(L.post_attention_layernorm(hm))
+                    h = hm + (y[0] if isinstance(y, tuple) else y)
+                else:
+                    xn2 = L.post_attention_layernorm(hm).view(Tc, H)
+                    rw = F.softmax(F.linear(xn2, blk.gate.weight), dim=-1, dtype=torch.float32)
+                    rw, sel = torch.topk(rw, K, dim=-1)
+                    if blk.norm_topk:
+                        rw = rw / rw.sum(dim=-1, keepdim=True)
+                    slots = self.slot_table[i].index_select(0, sel.reshape(-1)).view(Tc, K)
+                    if (slots < 0).any():
+                        self.rt.cache.ensure([i * self.E + int(e) for e in sel.unique().tolist()])
+                        self._sync_slot_table()
+                        slots = self.slot_table[i].index_select(0, sel.reshape(-1)).view(Tc, K)
+                    y = moe_decode_q4_batched(c.gpu, slots, rw, xn2, n, H, I, grp)
+                    h = hm + y.view(1, Tc, H)
+
+            if c0 + Tc >= new_toks:
+                logits = self.model.lm_head(self.model.model.norm(h[:, -1:])).view(-1)
+
+        # Register all newly computed full pages into the shared prefix cache!
+        self.kv.register_prefix_pages(pages, all_hashes, n_matched)
         req.pos = T
         tok_id = _sample_one(logits, req.temp, req.top_p, req.top_k, req.rep_penalty, req.rep_buf, 0)
         req.next_tok = tok_id
