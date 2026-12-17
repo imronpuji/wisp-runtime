@@ -674,34 +674,19 @@ class Qwen4ContinuousBatchEngine:
                     self.kv.ks_off,
                     self.kv.vs_off,
                 )
-                if Bb > 1:
-                    o = cascade_paged_gqa_decode_int8(
-                        q.squeeze(2),
-                        self.kv.gpu_pool[kv_l],
-                        bt_t,
-                        slen_t,
-                        self.n_pref_buf,
-                        at.scaling,
-                        self.Hk,
-                        self.kv.P,
-                        self.kv.v_off,
-                        self.kv.ks_off,
-                        self.kv.vs_off,
-                    )
-                else:
-                    o = batched_paged_gqa_decode_int8(
-                        q.squeeze(2),
-                        self.kv.gpu_pool[kv_l],
-                        bt_t,
-                        slen_t,
-                        at.scaling,
-                        self.Hk,
-                        self.kv.P,
-                        self.kv.v_off,
-                        self.kv.ks_off,
-                        self.kv.vs_off,
-                        block_t=32,
-                    )
+                o = cascade_paged_gqa_decode_int8(
+                    q.squeeze(2),
+                    self.kv.gpu_pool[kv_l],
+                    bt_t,
+                    slen_t,
+                    self.n_pref_buf,
+                    at.scaling,
+                    self.Hk,
+                    self.kv.P,
+                    self.kv.v_off,
+                    self.kv.ks_off,
+                    self.kv.vs_off,
+                )
                 o = o.reshape(Bb, 1, -1) * torch.sigmoid(gate)
                 h = at.o_proj(o)
 
@@ -1198,11 +1183,14 @@ class Qwen4ContinuousBatchEngine:
             return []
 
         max_bt = max(len(r.pages) for r in active)
-        # Detect longest shared prefix across all active requests for Hydragen / Cascade Tensor-Core Attention!
+        # Detect longest shared prefix across all active requests for 32-way Split-KV Hydragen / Cascade Attention!
+        # Also enabled for B == 1 (all full pages except tail) so 18K-32K single-user decode gets 32-way Split-KV!
         common_pref = 0
-        if B > 1:
-            min_full = min(len(r.pages) - 1 for r in active)
-            if min_full >= 4:
+        min_full = min(len(r.pages) - 1 for r in active)
+        if min_full >= 4:
+            if B == 1:
+                common_pref = min_full
+            else:
                 p0_pages = active[0].pages
                 while common_pref < min_full:
                     pid0 = p0_pages[common_pref]
