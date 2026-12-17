@@ -272,8 +272,13 @@ async def chat_completions(request: Request):
                     in_tool = True
                 if not in_tool:
                     delta = cur_text[len(prev_text) :]
-                    prev_text = cur_text
+                    # Hold back partial "<tool_call>" or "<function=" prefix so it never leaks to the UI!
+                    if tools and "<" in delta:
+                        tail = delta[delta.rfind("<") :]
+                        if any(tag.startswith(tail) for tag in ("<tool_call>", "<function=")):
+                            delta = delta[: delta.rfind("<")]
                     if delta:
+                        prev_text = cur_text[: len(prev_text) + len(delta)]
                         chunk = {
                             "id": req_id,
                             "object": "chat.completion.chunk",

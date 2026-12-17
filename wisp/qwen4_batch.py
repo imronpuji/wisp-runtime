@@ -794,15 +794,16 @@ class Qwen4ContinuousBatchEngine:
                 best_lcp = k
         if best_lcp >= 2:
             return best_lcp
-        # 2. Fallback: snapshot at the first `<|im_end|>` (end of system/tools prompt!) when prompt >= 256 tokens
+        # 2. Snapshot at the system/history `<|im_end|>` boundary (or max_blocks) when prompt >= 256 tokens
         if self._im_end_id is not None and T >= 4 * P:
-            try:
-                pos_end = ids.index(self._im_end_id)
+            # Find the last `<|im_end|>` before the final user turn (so multi-turn & multi-terminal both hit!)
+            im_ends = [idx for idx, tid in enumerate(ids) if tid == self._im_end_id]
+            for pos_end in reversed(im_ends):
                 blk = (pos_end + 1) // P
                 if 2 <= blk <= max_blocks:
                     return blk
-            except ValueError:
-                pass
+        if max_blocks >= 4:
+            return max_blocks
         return 0
 
     @torch.no_grad()
@@ -882,7 +883,15 @@ class Qwen4ContinuousBatchEngine:
                 self.kv.register_prefix_pages(pages, all_hashes[:snap_blocks], 0)
                 self._save_hybrid_snap(all_hashes[snap_blocks - 1], cache_p, ple_ctx_p)
                 del out_p, cache_p
-                last_logits = self._prefill_suffix(req, reuse=pref_len, slot=slot, pages=pages)
+                n_full = len(all_hashes)
+                if n_full > snap_blocks:
+                    mid_pos = n_full * P
+                    _ = self._prefill_suffix(req, reuse=pref_len, slot=slot, pages=pages, end_pos=mid_pos)
+                    self.kv.register_prefix_pages(pages, all_hashes[:n_full], snap_blocks)
+                    self._save_hybrid_snap_from_slot(all_hashes[n_full - 1], slot, req.ple_ctx_cpu)
+                    last_logits = self._prefill_suffix(req, reuse=mid_pos, slot=slot, pages=pages)
+                else:
+                    last_logits = self._prefill_suffix(req, reuse=pref_len, slot=slot, pages=pages)
             else:
                 ids = torch.tensor(req.prompt_ids, dtype=torch.long, device=self.dev).unsqueeze(0)
                 out = self.model(input_ids=ids, use_cache=True)
