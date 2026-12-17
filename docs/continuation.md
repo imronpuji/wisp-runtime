@@ -477,3 +477,20 @@ We eliminated all four bottlenecks in [wisp/kernels.py](../wisp/kernels.py), [wi
 - **Vectorized `uint32` 4-bit MoE (`_gate_up_u32_kernel` + `_down_sum_u32_kernel`):** Loads 8 nibbles per 32-bit word (`4.16 → 2.87 ms/tok`, **1.82× faster** than original `5.23 ms/tok`, `max_err = 6.1e-5` in bf16).
 - **100% VRAM Preload + Zero-Overhead Refill (`--vram-gb 24 --zero-sync --exact --kv-bits 8`):** Auto-preloads all 6,144 experts in ~1.2s, skips `_post_token_refill` when 100% resident, and combines with O(1) incremental SSE decode + official Qwen3-Coder sampling (`rep_penalty=1.05, top_p=0.8, top_k=20`) in `scripts/serve_openai.py` → **`103.0 tok/s` live HTTP SSE streaming** (512 tokens, 128K INT8 KV, **100% exact lossless routing**, 0 misses/skips/substitutions).
 - Added [scripts/gradio_chat.py](../scripts/gradio_chat.py) for interactive streaming chat with live `tok/s` & TTFT telemetry.
+
+---
+
+## 12. Multi-User Continuous Batching (1 / 5 / 10 / 20 Concurrent Users, Bucketed CUDA Graphs)
+
+To serve multiple simultaneous users without head-of-line blocking, we implemented a lock-free **Continuous Batching Engine** in [wisp/batch_engine.py](../wisp/batch_engine.py) (`SharedPagedKV` unified GPU INT8 KV page pool + `ContinuousBatchEngine` with bucketed 48-layer CUDA graphs `B ∈ {1, 2, 4, 5, 8, 10, 12, 16, 20, 24}`), backed by three new batched Triton kernels in [wisp/kernels.py](../wisp/kernels.py) (`batched_kv_append_int8`, `batched_paged_gqa_decode_int8`, and zero-sync `moe_decode_q4_batched`), wired into [scripts/serve_openai.py](../scripts/serve_openai.py) (`--max-batch 24 --kv-pages 512`).
+
+### Real Concurrent HTTP SSE Load Test (`Qwen3-Coder-30B-A3B-Instruct`, 4-bit 100% Exact, 24 GB VRAM, `max_tokens=128`)
+
+| Concurrent Users | Eager Batch Total | **Bucketed CUDA Graph Total** | Per-User Decode | TTFT (p50 / p95) | Wall Time |
+|---:|---:|---:|---:|---:|---:|
+| **1 user** | `14.3 tok/s` | **`79.5 tok/s` (`96.4` decode)** | **96.4 tok/s** | `0.29s / 0.29s` | `1.61s` |
+| **5 users** | `62.1 tok/s` | **`114.4 tok/s`** | **30.5 tok/s** | `0.32s / 0.41s` | `4.49s` |
+| **10 users** | `102.0 tok/s` | **`195.8 tok/s`** | **21.4 tok/s** | `0.57s / 0.91s` | `6.54s` |
+| **20 users** | `182.8 tok/s` | **`228.0 tok/s`** | **13.0 tok/s** | `1.07s / 2.18s` | `11.23s` |
+
+*(Reproduce with `python scripts/bench_concurrent.py --url http://127.0.0.1:8001/v1 --users 1,5,10,20 --max-tokens 128`.)*

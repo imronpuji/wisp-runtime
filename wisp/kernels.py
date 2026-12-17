@@ -1735,3 +1735,350 @@ def gpu_cam_route(logits, slot_row, meta_out, trace_out, k, norm_topk=True, sub_
         MISS_SKIP=float(miss_skip),
         num_warps=2,
     )
+
+
+# ---------------------------------------------------------------------------------------------
+# Multi-User Continuous Batching Kernels (B = 1..32 concurrent users):
+#   1. _batched_gu_u32_kernel + _batched_down_u32_kernel (4-bit MoE, zero-sync, 568+ tok/s @ B=20)
+#   2. _batched_kv_append_int8_kernel (writes B users' K/V into shared paged INT8 pool)
+#   3. _batched_paged_gqa_decode_int8_kernel (vLLM-style batched paged INT8 GQA attention)
+# ---------------------------------------------------------------------------------------------
+@triton.jit
+def _batched_gu_u32_kernel(
+    pool_ptr,
+    slots_ptr,
+    x_ptr,
+    out_ptr,
+    NBYTES: tl.constexpr,
+    NCODE: tl.constexpr,
+    NG: tl.constexpr,
+    NHALF: tl.constexpr,
+    NGM: tl.constexpr,
+    H: tl.constexpr,
+    I: tl.constexpr,
+    GROUP: tl.constexpr,
+    K: tl.constexpr,
+    BLOCK_R: tl.constexpr,
+):
+    pid_r = tl.program_id(0)
+    bk = tl.program_id(1)
+    b = bk // K
+    slot = tl.load(slots_ptr + bk).to(tl.int64)
+    base = pool_ptr + slot * NBYTES
+    base_u32 = base.to(tl.pointer_type(tl.uint32))
+    up_u32 = (base + NHALF).to(tl.pointer_type(tl.uint32))
+    sc_ptr = (base + NCODE).to(tl.pointer_type(tl.float16))
+    mn_ptr = (base + NCODE + 2 * NG).to(tl.pointer_type(tl.float16))
+
+    U32_G: tl.constexpr = GROUP // 8
+    ROW_U32: tl.constexpr = H // 8
+    GPR: tl.constexpr = H // GROUP
+    rows = pid_r * BLOCK_R + tl.arange(0, BLOCK_R)
+    rmask = rows < I
+    rows64 = rows.to(tl.int64)
+    u = tl.arange(0, U32_G).to(tl.int64)
+    acc_g = tl.zeros([BLOCK_R], dtype=tl.float32)
+    acc_u = tl.zeros([BLOCK_R], dtype=tl.float32)
+    x_base = x_ptr + b.to(tl.int64) * H
+
+    for c in range(GPR):
+        xb = x_base + c * GROUP + u * 8
+        x0 = tl.load(xb + 0).to(tl.float32)
+        x1 = tl.load(xb + 1).to(tl.float32)
+        x2 = tl.load(xb + 2).to(tl.float32)
+        x3 = tl.load(xb + 3).to(tl.float32)
+        x4 = tl.load(xb + 4).to(tl.float32)
+        x5 = tl.load(xb + 5).to(tl.float32)
+        x6 = tl.load(xb + 6).to(tl.float32)
+        x7 = tl.load(xb + 7).to(tl.float32)
+        xs = tl.sum(x0 + x1 + x2 + x3 + x4 + x5 + x6 + x7, axis=0)
+        uoff = rows64[:, None] * ROW_U32 + c * U32_G + u[None, :]
+        g = rows64 * GPR + c
+
+        w = tl.load(base_u32 + uoff, mask=rmask[:, None], other=0)
+        dot = tl.sum(
+            (w & 15).to(tl.float32) * x0[None, :]
+            + ((w >> 4) & 15).to(tl.float32) * x1[None, :]
+            + ((w >> 8) & 15).to(tl.float32) * x2[None, :]
+            + ((w >> 12) & 15).to(tl.float32) * x3[None, :]
+            + ((w >> 16) & 15).to(tl.float32) * x4[None, :]
+            + ((w >> 20) & 15).to(tl.float32) * x5[None, :]
+            + ((w >> 24) & 15).to(tl.float32) * x6[None, :]
+            + ((w >> 28) & 15).to(tl.float32) * x7[None, :],
+            axis=1,
+        )
+        acc_g += (
+            tl.load(sc_ptr + g, mask=rmask, other=0.0).to(tl.float32) * dot
+            + tl.load(mn_ptr + g, mask=rmask, other=0.0).to(tl.float32) * xs
+        )
+
+        w = tl.load(up_u32 + uoff, mask=rmask[:, None], other=0)
+        dot = tl.sum(
+            (w & 15).to(tl.float32) * x0[None, :]
+            + ((w >> 4) & 15).to(tl.float32) * x1[None, :]
+            + ((w >> 8) & 15).to(tl.float32) * x2[None, :]
+            + ((w >> 12) & 15).to(tl.float32) * x3[None, :]
+            + ((w >> 16) & 15).to(tl.float32) * x4[None, :]
+            + ((w >> 20) & 15).to(tl.float32) * x5[None, :]
+            + ((w >> 24) & 15).to(tl.float32) * x6[None, :]
+            + ((w >> 28) & 15).to(tl.float32) * x7[None, :],
+            axis=1,
+        )
+        acc_u += (
+            tl.load(sc_ptr + NGM + g, mask=rmask, other=0.0).to(tl.float32) * dot
+            + tl.load(mn_ptr + NGM + g, mask=rmask, other=0.0).to(tl.float32) * xs
+        )
+
+    tl.store(out_ptr + bk.to(tl.int64) * I + rows, acc_g * tl.sigmoid(acc_g) * acc_u, mask=rmask)
+
+
+@triton.jit
+def _batched_down_u32_kernel(
+    pool_ptr,
+    slots_ptr,
+    weights_ptr,
+    a_ptr,
+    out_ptr,
+    NBYTES: tl.constexpr,
+    NCODE: tl.constexpr,
+    NG: tl.constexpr,
+    NHALF: tl.constexpr,
+    NGM: tl.constexpr,
+    H: tl.constexpr,
+    I: tl.constexpr,
+    GROUP: tl.constexpr,
+    K: tl.constexpr,
+    BLOCK_R: tl.constexpr,
+):
+    pid_r = tl.program_id(0)
+    b = tl.program_id(1)
+    U32_G: tl.constexpr = GROUP // 8
+    ROW_U32: tl.constexpr = I // 8
+    GPR: tl.constexpr = I // GROUP
+    rows = pid_r * BLOCK_R + tl.arange(0, BLOCK_R)
+    rmask = rows < H
+    rows64 = rows.to(tl.int64)
+    u = tl.arange(0, U32_G).to(tl.int64)
+    total = tl.zeros([BLOCK_R], dtype=tl.float32)
+    b_off = b.to(tl.int64) * K
+
+    for j in range(K):
+        wj = tl.load(weights_ptr + b_off + j)
+        if wj != 0.0:
+            slot = tl.load(slots_ptr + b_off + j).to(tl.int64)
+            base = pool_ptr + slot * NBYTES
+            dn_u32 = (base + 2 * NHALF).to(tl.pointer_type(tl.uint32))
+            sc_ptr = (base + NCODE).to(tl.pointer_type(tl.float16))
+            mn_ptr = (base + NCODE + 2 * NG).to(tl.pointer_type(tl.float16))
+            acc = tl.zeros([BLOCK_R], dtype=tl.float32)
+            a_base = a_ptr + (b_off + j) * I
+            for c in range(GPR):
+                ab = a_base + c * GROUP + u * 8
+                a0 = tl.load(ab + 0)
+                a1 = tl.load(ab + 1)
+                a2 = tl.load(ab + 2)
+                a3 = tl.load(ab + 3)
+                a4 = tl.load(ab + 4)
+                a5 = tl.load(ab + 5)
+                a6 = tl.load(ab + 6)
+                a7 = tl.load(ab + 7)
+                asum = tl.sum(a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7, axis=0)
+                uoff = rows64[:, None] * ROW_U32 + c * U32_G + u[None, :]
+                w = tl.load(dn_u32 + uoff, mask=rmask[:, None], other=0)
+                dot = tl.sum(
+                    (w & 15).to(tl.float32) * a0[None, :]
+                    + ((w >> 4) & 15).to(tl.float32) * a1[None, :]
+                    + ((w >> 8) & 15).to(tl.float32) * a2[None, :]
+                    + ((w >> 12) & 15).to(tl.float32) * a3[None, :]
+                    + ((w >> 16) & 15).to(tl.float32) * a4[None, :]
+                    + ((w >> 20) & 15).to(tl.float32) * a5[None, :]
+                    + ((w >> 24) & 15).to(tl.float32) * a6[None, :]
+                    + ((w >> 28) & 15).to(tl.float32) * a7[None, :],
+                    axis=1,
+                )
+                g = 2 * NGM + rows64 * GPR + c
+                acc += (
+                    tl.load(sc_ptr + g, mask=rmask, other=0.0).to(tl.float32) * dot
+                    + tl.load(mn_ptr + g, mask=rmask, other=0.0).to(tl.float32) * asum
+                )
+            total += wj * acc
+    tl.store(out_ptr + b.to(tl.int64) * H + rows, total, mask=rmask)
+
+
+def moe_decode_q4_batched(pool, slots, weights, x, n, H, I, group=128):
+    """Zero-sync batched 4-bit MoE decode for B concurrent tokens: x [B, H], slots [B, K] int32, weights [B, K] fp32."""
+    B, K = slots.shape
+    nbytes = pool.shape[1]
+    kw = dict(
+        NBYTES=nbytes, NCODE=3 * n // 2, NG=3 * n // group, NHALF=n // 2, NGM=n // group, H=H, I=I, GROUP=group, K=K
+    )
+    x_c = x.contiguous()
+    s_c = slots.contiguous()
+    w_c = weights.float().contiguous()
+    a = torch.empty((B * K, I), dtype=torch.float32, device=x.device)
+    out = torch.empty((B, H), dtype=x.dtype, device=x.device)
+    _batched_gu_u32_kernel[(triton.cdiv(I, 8), B * K)](pool, s_c, x_c, a, BLOCK_R=8, num_warps=2, **kw)
+    _batched_down_u32_kernel[(triton.cdiv(H, 16), B)](pool, s_c, w_c, a, out, BLOCK_R=16, num_warps=8, **kw)
+    return out
+
+
+@triton.jit
+def _batched_kv_append_int8_kernel(
+    k_ptr,
+    v_ptr,
+    pool_ptr,
+    bt_ptr,
+    pos_ptr,
+    HK: tl.constexpr,
+    D: tl.constexpr,
+    PAGE_SIZE: tl.constexpr,
+    MAX_BT: tl.constexpr,
+    PAGE_BYTES: tl.constexpr,
+    V_OFF: tl.constexpr,
+    KS_OFF: tl.constexpr,
+    VS_OFF: tl.constexpr,
+):
+    b = tl.program_id(0)
+    hk = tl.program_id(1)
+    d = tl.arange(0, D)
+    pos = tl.load(pos_ptr + b).to(tl.int64)
+    pid = pos // PAGE_SIZE
+    in_p = pos % PAGE_SIZE
+    slot = tl.load(bt_ptr + b.to(tl.int64) * MAX_BT + pid).to(tl.int64)
+
+    in_off = (b.to(tl.int64) * HK + hk) * D + d
+    k = tl.load(k_ptr + in_off).to(tl.float32)
+    v = tl.load(v_ptr + in_off).to(tl.float32)
+    ks16 = (tl.maximum(tl.max(tl.abs(k), axis=0), 1e-5) / 127.0).to(tl.float16)
+    vs16 = (tl.maximum(tl.max(tl.abs(v), axis=0), 1e-5) / 127.0).to(tl.float16)
+    kq = k / ks16.to(tl.float32)
+    kq = tl.where(kq >= 0.0, tl.floor(kq + 0.5), tl.ceil(kq - 0.5))
+    kq = tl.maximum(tl.minimum(kq, 127.0), -127.0).to(tl.int8)
+    vq = v / vs16.to(tl.float32)
+    vq = tl.where(vq >= 0.0, tl.floor(vq + 0.5), tl.ceil(vq - 0.5))
+    vq = tl.maximum(tl.minimum(vq, 127.0), -127.0).to(tl.int8)
+
+    page_base = pool_ptr + slot * PAGE_BYTES
+    hk64 = hk.to(tl.int64)
+    tl.store(page_base.to(tl.pointer_type(tl.int8)) + (hk64 * PAGE_SIZE + in_p) * D + d, kq)
+    tl.store((page_base + V_OFF).to(tl.pointer_type(tl.int8)) + (hk64 * PAGE_SIZE + in_p) * D + d, vq)
+    tl.store((page_base + KS_OFF).to(tl.pointer_type(tl.float16)) + hk64 * PAGE_SIZE + in_p, ks16)
+    tl.store((page_base + VS_OFF).to(tl.pointer_type(tl.float16)) + hk64 * PAGE_SIZE + in_p, vs16)
+
+
+def batched_kv_append_int8(k, v, pool_l, block_tables, write_pos, page_size, v_off, ks_off, vs_off):
+    """Append 1 token for B concurrent sequences into shared INT8 paged pool_l [num_pages, page_bytes]."""
+    B, Hk, D = k.shape
+    _batched_kv_append_int8_kernel[(B, Hk)](
+        k.contiguous(),
+        v.contiguous(),
+        pool_l,
+        block_tables,
+        write_pos,
+        HK=Hk,
+        D=D,
+        PAGE_SIZE=page_size,
+        MAX_BT=block_tables.shape[1],
+        PAGE_BYTES=pool_l.shape[1],
+        V_OFF=v_off,
+        KS_OFF=ks_off,
+        VS_OFF=vs_off,
+        num_warps=2,
+    )
+
+
+@triton.jit
+def _batched_paged_gqa_decode_int8_kernel(
+    q_ptr,
+    pool_ptr,
+    bt_ptr,
+    seq_lens_ptr,
+    out_ptr,
+    scale,
+    HK: tl.constexpr,
+    G: tl.constexpr,
+    PAGE_SIZE: tl.constexpr,
+    D: tl.constexpr,
+    BLOCK_T: tl.constexpr,
+    MAX_BT: tl.constexpr,
+    PAGE_BYTES: tl.constexpr,
+    V_OFF: tl.constexpr,
+    KS_OFF: tl.constexpr,
+    VS_OFF: tl.constexpr,
+):
+    b = tl.program_id(0)
+    hk = tl.program_id(1)
+    g = tl.program_id(2)
+    hq = hk * G + g
+    HQ: tl.constexpr = HK * G
+    d = tl.arange(0, D)
+
+    q = tl.load(q_ptr + (b.to(tl.int64) * HQ + hq) * D + d).to(tl.float32) * scale
+    seq_len = tl.load(seq_lens_ptr + b).to(tl.int32)
+    n_pages = (seq_len + PAGE_SIZE - 1) // PAGE_SIZE
+    tail_len = seq_len - (n_pages - 1) * PAGE_SIZE
+
+    m_i = -1.0e9
+    l_i = 0.0
+    acc = tl.zeros([D], dtype=tl.float32)
+
+    HEAD_KV_STRIDE: tl.constexpr = PAGE_SIZE * D
+    HEAD_SC_STRIDE: tl.constexpr = PAGE_SIZE
+    SUB_BLOCKS: tl.constexpr = PAGE_SIZE // BLOCK_T
+    bt_base = bt_ptr + b.to(tl.int64) * MAX_BT
+
+    for pi in range(n_pages):
+        slot = tl.load(bt_base + pi).to(tl.int64)
+        valid_len = tl.where(pi == n_pages - 1, tail_len, PAGE_SIZE)
+        page_base = pool_ptr + slot * PAGE_BYTES
+        k_base = page_base.to(tl.pointer_type(tl.int8)) + hk.to(tl.int64) * HEAD_KV_STRIDE
+        v_base = (page_base + V_OFF).to(tl.pointer_type(tl.int8)) + hk.to(tl.int64) * HEAD_KV_STRIDE
+        ks_base = (page_base + KS_OFF).to(tl.pointer_type(tl.float16)) + hk.to(tl.int64) * HEAD_SC_STRIDE
+        vs_base = (page_base + VS_OFF).to(tl.pointer_type(tl.float16)) + hk.to(tl.int64) * HEAD_SC_STRIDE
+        for sb in range(SUB_BLOCKS):
+            t0 = sb * BLOCK_T
+            offs_t = t0 + tl.arange(0, BLOCK_T)
+            tmask = offs_t < valid_len
+            kv_off = offs_t[:, None].to(tl.int64) * D + d[None, :]
+            k = tl.load(k_base + kv_off, mask=tmask[:, None], other=0).to(tl.float32)
+            ks = tl.load(ks_base + offs_t, mask=tmask, other=0.0).to(tl.float32)
+            qk = tl.sum(k * q[None, :], axis=1) * ks
+            qk = tl.where(tmask, qk, -1.0e9)
+            m_new = tl.maximum(m_i, tl.max(qk, axis=0))
+            alpha = tl.exp(m_i - m_new)
+            p = tl.where(tmask, tl.exp(qk - m_new), 0.0)
+            l_i = l_i * alpha + tl.sum(p, axis=0)
+            v = tl.load(v_base + kv_off, mask=tmask[:, None], other=0).to(tl.float32)
+            vs = tl.load(vs_base + offs_t, mask=tmask, other=0.0).to(tl.float32)
+            acc = acc * alpha + tl.sum((p * vs)[:, None] * v, axis=0)
+            m_i = m_new
+
+    out = acc / tl.maximum(l_i, 1.0e-9)
+    tl.store(out_ptr + (b.to(tl.int64) * HQ + hq) * D + d, out)
+
+
+def batched_paged_gqa_decode_int8(q, pool_l, block_tables, seq_lens, scale, hk, page_size, v_off, ks_off, vs_off, block_t=64):
+    """vLLM-style batched paged INT8 GQA decode: q [B, Hq, D] -> out [B, Hq, D]."""
+    B, Hq, D = q.shape
+    G = Hq // hk
+    out = torch.empty((B, Hq, D), dtype=q.dtype, device=q.device)
+    _batched_paged_gqa_decode_int8_kernel[(B, hk, G)](
+        q.contiguous(),
+        pool_l,
+        block_tables,
+        seq_lens,
+        out,
+        float(scale),
+        HK=hk,
+        G=G,
+        PAGE_SIZE=page_size,
+        D=D,
+        BLOCK_T=min(block_t, page_size),
+        MAX_BT=block_tables.shape[1],
+        PAGE_BYTES=pool_l.shape[1],
+        V_OFF=v_off,
+        KS_OFF=ks_off,
+        VS_OFF=vs_off,
+        num_warps=4,
+    )
+    return out

@@ -11,6 +11,7 @@ Usage:
 """
 
 import argparse
+import asyncio
 import hashlib
 import json
 import os
@@ -32,6 +33,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from wisp import runner
+from wisp.batch_engine import ContinuousBatchEngine, SharedPagedKV
 from wisp.int8_linear import quantize_nonexperts_int8
 from wisp.kv_paged import SparsePagedDecoder, SparsePagedKV
 from wisp.model import configure, nbytes_of
@@ -282,7 +284,18 @@ def list_models():
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "model": STATE["model_id"], "max_ctx": STATE["max_ctx"], "kv_pos": STATE["kv"].pos}
+    eng = STATE.get("batch_engine")
+    if eng is not None:
+        return {
+            "status": "ok",
+            "mode": "continuous_batch",
+            "model": STATE["model_id"],
+            "max_batch": eng.max_batch,
+            "active_users": eng.stats["active"],
+            "free_kv_pages": eng.kv.num_free(),
+            "total_tokens": eng.stats["tokens"],
+        }
+    return {"status": "ok", "mode": "single_user", "model": STATE["model_id"], "max_ctx": STATE["max_ctx"], "kv_pos": STATE["kv"].pos}
 
 
 def _make_aux_decoder(max_tokens: int):
@@ -436,6 +449,99 @@ async def chat_completions(request: Request):
     req_id = f"chatcmpl-{uuid.uuid4().hex[:16]}"
     created = int(time.time())
     model_id = body.get("model") or STATE["model_id"]
+
+    # ---- Multi-User Continuous Batching fast path (lock-free across 1..24+ concurrent users!) ----
+    eng = STATE.get("batch_engine")
+    if eng is not None:
+        tok = STATE["tok"]
+        ids, _ = build_prompt_ids(messages, tools, max_new)
+        out_q = eng.submit(ids, max_new=max_new, temp=temp, top_p=top_p, top_k=top_k, rep_penalty=rep_penalty)
+        if not stream:
+            def _drain():
+                res = []
+                while True:
+                    tid = out_q.get()
+                    if tid is None:
+                        break
+                    res.append(tid)
+                return res
+            out_ids = await asyncio.to_thread(_drain)
+            raw = tok.decode(out_ids, skip_special_tokens=True)
+            clean, tcs = parse_tool_calls(raw)
+            msg = {"role": "assistant", "content": clean if clean else None}
+            if tcs:
+                msg["tool_calls"] = tcs
+            return JSONResponse(
+                {
+                    "id": req_id,
+                    "object": "chat.completion",
+                    "created": created,
+                    "model": model_id,
+                    "choices": [
+                        {
+                            "index": 0,
+                            "message": msg,
+                            "finish_reason": "tool_calls" if tcs else ("length" if len(out_ids) >= max_new else "stop"),
+                        }
+                    ],
+                    "usage": {
+                        "prompt_tokens": len(ids),
+                        "completion_tokens": len(out_ids),
+                        "total_tokens": len(ids) + len(out_ids),
+                    },
+                }
+            )
+
+        async def batch_gen():
+            yield f"data: {json.dumps({'id': req_id, 'object': 'chat.completion.chunk', 'created': created, 'model': model_id, 'choices': [{'index': 0, 'delta': {'role': 'assistant', 'content': ''}, 'finish_reason': None}]})}\n\n"
+            out_ids = []
+            emitted_idx = 0
+            pending_txt = ""
+            buffering_tool = False
+            while True:
+                tid = await asyncio.to_thread(out_q.get)
+                if tid is None:
+                    break
+                out_ids.append(tid)
+                if buffering_tool:
+                    continue
+                anchor = max(0, emitted_idx - 8)
+                base_t = tok.decode(out_ids[anchor:emitted_idx], skip_special_tokens=True) if emitted_idx > anchor else ""
+                full_t = tok.decode(out_ids[anchor:], skip_special_tokens=True)
+                chunk_t = full_t[len(base_t) :] if full_t.startswith(base_t) else tok.decode(out_ids[emitted_idx:], skip_special_tokens=True)
+                if chunk_t.endswith("\ufffd"):
+                    continue
+                emitted_idx = len(out_ids)
+                pending_txt += chunk_t
+                if "<tool_call>" in pending_txt or "<function=" in pending_txt:
+                    buffering_tool = True
+                    continue
+                safe_end = len(pending_txt)
+                for tag_tok in ("<tool_call>", "<function="):
+                    for k_i in range(1, min(len(tag_tok), len(pending_txt)) + 1):
+                        if tag_tok.startswith(pending_txt[-k_i:]):
+                            safe_end = min(safe_end, len(pending_txt) - k_i)
+                            break
+                if safe_end > 0:
+                    delta = pending_txt[:safe_end]
+                    pending_txt = pending_txt[safe_end:]
+                    yield f"data: {json.dumps({'id': req_id, 'object': 'chat.completion.chunk', 'created': created, 'model': model_id, 'choices': [{'index': 0, 'delta': {'content': delta}, 'finish_reason': None}]})}\n\n"
+            if pending_txt and not buffering_tool:
+                yield f"data: {json.dumps({'id': req_id, 'object': 'chat.completion.chunk', 'created': created, 'model': model_id, 'choices': [{'index': 0, 'delta': {'content': pending_txt}, 'finish_reason': None}]})}\n\n"
+            raw_full = tok.decode(out_ids, skip_special_tokens=True)
+            _, tcs = parse_tool_calls(raw_full)
+            if tcs:
+                for idx_tc, tc in enumerate(tcs):
+                    yield f"data: {json.dumps({'id': req_id, 'object': 'chat.completion.chunk', 'created': created, 'model': model_id, 'choices': [{'index': 0, 'delta': {'tool_calls': [{'index': idx_tc, 'id': tc['id'], 'type': 'function', 'function': tc['function']}]}, 'finish_reason': None}]})}\n\n"
+            fr = "tool_calls" if tcs else ("length" if len(out_ids) >= max_new else "stop")
+            yield f"data: {json.dumps({'id': req_id, 'object': 'chat.completion.chunk', 'created': created, 'model': model_id, 'choices': [{'index': 0, 'delta': {}, 'finish_reason': fr}]})}\n\n"
+            yield "data: [DONE]\n\n"
+
+        return StreamingResponse(
+            batch_gen(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
 
     if not stream:
         with LOCK:
@@ -710,6 +816,8 @@ def main():
     ap.add_argument("--zero-sync", action=argparse.BooleanOptionalAction, default=False, help="Zero-Sync single-graph 48L decode (opt-in for max speed)")
     ap.add_argument("--exact", action=argparse.BooleanOptionalAction, default=False, help="100% exact MoE routing (disable CAM-Sub/CAM-Skip)")
     ap.add_argument("--max-admit", type=int, default=32, help="Max missed experts admitted async per token in zero-sync mode")
+    ap.add_argument("--max-batch", type=int, default=1, help="Max concurrent users (1=single-user 128K mode, >1=Continuous Batching engine)")
+    ap.add_argument("--kv-pages", type=int, default=512, help="Shared GPU INT8 KV pages (64 tok/page) for continuous batching mode")
     ap.add_argument("--spec-draft", type=int, default=0, help="Experimental SuffixDecoding max draft tokens (0 disables; default 0 for 128-expert MoE)")
     ap.add_argument("--port", type=int, default=8001)
     ap.add_argument("--model-id", default="wisp-qwen3-coder-30b-a3b")
@@ -718,6 +826,45 @@ def main():
     model, cfg, rt, tok = runner.setup(a.model_dir, a.bits, cpu_threads=12)
     quantize_nonexperts_int8(model)
     nonexp = nbytes_of(model)
+    GIB = 2**30
+    stop_ids = {tok.convert_tokens_to_ids("<|im_end|>"), tok.eos_token_id}
+
+    if a.max_batch > 1:
+        kv_pool = SharedPagedKV(
+            cfg.num_hidden_layers,
+            cfg.num_key_value_heads,
+            getattr(cfg, "head_dim", cfg.hidden_size // cfg.num_attention_heads),
+            num_pages=a.kv_pages,
+            page_size=64,
+            device="cuda",
+        )
+        free_exp = a.vram_gb * GIB - nonexp - kv_pool.gpu_bytes - 1.35 * GIB
+        slots = max(0, min(int(free_exp // rt.store.nbytes), rt.store.L * rt.store.E))
+        print(
+            f"[openai] CONTINUOUS BATCHING | max_batch={a.max_batch} | vram={a.vram_gb}GB | bits={a.bits} | "
+            f"kv_pool={a.kv_pages} pages ({a.kv_pages*64:,} tok, {kv_pool.gpu_bytes/GIB:.2f}GiB) | expert_slots={slots}",
+            flush=True,
+        )
+        configure(rt, slots, "clock", "transfer", prefetch=False, vram_cap_gb=a.vram_gb)
+        if slots >= rt.store.L * rt.store.E:
+            t_pl = time.perf_counter()
+            rt.cache.ensure(list(range(rt.store.L * rt.store.E)))
+            torch.cuda.synchronize()
+            print(f"[openai] preloaded 100% ({slots}) experts into VRAM in {time.perf_counter()-t_pl:.2f}s", flush=True)
+        eng = ContinuousBatchEngine(model, rt, tok, kv_pool, stop_ids, max_batch=a.max_batch)
+        eng.warmup_graphs((1, 5, 10, 20))
+        eng.start()
+        STATE["batch_engine"] = eng
+        STATE["rt"] = rt
+        STATE["tok"] = tok
+        STATE["stop"] = stop_ids
+        STATE["model_id"] = a.model_id
+        STATE["model_dir"] = a.model_dir
+        STATE["max_ctx"] = a.kv_pages * 64
+        print(f"[openai] Continuous Batching API ready on http://127.0.0.1:{a.port}/v1 (max_batch={a.max_batch})", flush=True)
+        uvicorn.run(app, host="127.0.0.1", port=a.port, log_level="warning")
+        return
+
     kv = SparsePagedKV(
         cfg.num_hidden_layers,
         cfg.num_key_value_heads,
