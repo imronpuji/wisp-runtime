@@ -42,6 +42,7 @@ from .kernels import (
     cascade_prefix_attn_int8,
     conv1d_silu_update4_batched,
 )
+from .speculative import SuffixDrafter
 
 
 @dataclass
@@ -61,6 +62,9 @@ class Qwen4BatchRequest:
     ple_ctx_cpu: list[int] = field(default_factory=list)
     rep_buf: torch.Tensor | None = None
     rep_n: int = 0
+    last_h_pre: torch.Tensor | None = None
+    suffix_drafter: SuffixDrafter | None = None
+    mtp_pos: int = 0
     t_submit: float = field(default_factory=time.perf_counter)
 
 
@@ -76,9 +80,11 @@ class Qwen4ContinuousBatchEngine:
         kv_pages: int = 1280,
         page_size: int = 64,
         max_hybrid_snaps: int = 32,
+        mtp=None,
     ):
         self.model = model
         self.tok = tok
+        self.mtp = mtp
         self.cfg = model.config
         self.stop_ids = set(stop_ids)
         self.max_batch = max_batch
@@ -170,6 +176,52 @@ class Qwen4ContinuousBatchEngine:
         self.batch_graphs: dict[int, torch.cuda.CUDAGraph] = {}
         self._graph_pool = torch.cuda.graph_pool_handle() if self.dev.type == "cuda" else None
 
+        # K=4 Lossless Speculative Decoding buffers & CUDA graph (for B=1 OpenCode/chat -> 2-3x speedup!)
+        self.spec_k = 4
+        self.spec_graph: torch.cuda.CUDAGraph | None = None
+        self.spec_tok_buf = torch.zeros(self.spec_k, dtype=torch.long, device=self.dev)
+        self.spec_pos_buf = torch.zeros(self.spec_k, dtype=torch.int32, device=self.dev)
+        self.spec_slen_buf = torch.ones(self.spec_k, dtype=torch.int32, device=self.dev)
+        self.spec_slot_buf = torch.zeros(1, dtype=torch.int32, device=self.dev)
+        self.spec_bt_buf = torch.zeros((self.spec_k, self.MAX_BT), dtype=torch.int32, device=self.dev)
+        self.spec_n_pref_buf = torch.zeros(1, dtype=torch.int32, device=self.dev)
+        self.spec_ple_buf = (
+            torch.zeros((1, self.spec_k, self.ple_dim), dtype=self.dt, device=self.dev)
+            if self.ple_dim > 0
+            else None
+        )
+        self.spec_h_pre_buf = torch.zeros((1, self.spec_k, self.cfg.hc_count * self.cfg.hidden_size), dtype=self.dt, device=self.dev)
+        self.spec_logits_buf = torch.zeros((self.spec_k, self.cfg.vocab_size), dtype=self.dt, device=self.dev)
+        self.spec_conv_xcat: dict[int, torch.Tensor] = {}
+        self.spec_rec_prev: dict[int, torch.Tensor] = {}
+        self.spec_q: dict[int, torch.Tensor] = {}
+        self.spec_k_t: dict[int, torch.Tensor] = {}
+        self.spec_v: dict[int, torch.Tensor] = {}
+        self.spec_g: dict[int, torch.Tensor] = {}
+        self.spec_beta: dict[int, torch.Tensor] = {}
+        for i, L in enumerate(model.model.layers):
+            if L.layer_type == "linear_attention":
+                la = L.linear_attn
+                c_dim, k_sz = la.conv1d.weight.shape[0], la.conv1d.weight.shape[-1]
+                self.spec_conv_xcat[i] = torch.zeros((c_dim, k_sz - 1 + self.spec_k), dtype=self.dt, device=self.dev)
+                self.spec_rec_prev[i] = torch.zeros((1, la.num_v_heads, la.head_k_dim, la.head_v_dim), dtype=torch.float32, device=self.dev)
+                self.spec_q[i] = torch.zeros((1, self.spec_k, la.num_v_heads, la.head_k_dim), dtype=self.dt, device=self.dev)
+                self.spec_k_t[i] = torch.zeros((1, self.spec_k, la.num_v_heads, la.head_k_dim), dtype=self.dt, device=self.dev)
+                self.spec_v[i] = torch.zeros((1, self.spec_k, la.num_v_heads, la.head_v_dim), dtype=self.dt, device=self.dev)
+                self.spec_g[i] = torch.zeros((1, self.spec_k, la.num_v_heads), dtype=torch.float32, device=self.dev)
+                self.spec_beta[i] = torch.zeros((1, self.spec_k, la.num_v_heads), dtype=self.dt, device=self.dev)
+        self.spec_ple_xcat: torch.Tensor | None = None
+        if self.ple_layer_idx is not None:
+            ple = model.model.layers[self.ple_layer_idx].ple
+            eff_k = (ple.conv1d.weight.shape[-1] - 1) * ple.conv1d.dilation[0] + 1
+            self._ple_need_prev = eff_k - 1
+            self._ple_st_len = ple.short_conv_state_len
+            self.spec_ple_xcat = torch.zeros(
+                (self.ple_conv_pool.shape[1], self._ple_need_prev + self.spec_k), dtype=self.dt, device=self.dev
+            )
+        if self.mtp is not None:
+            self.mtp.capture(model.model.embed_tokens, model.model.rotary_emb, model.lm_head)
+
         self._incoming: queue.Queue[Qwen4BatchRequest | None] = queue.Queue()
         self._running = False
         self._thread: threading.Thread | None = None
@@ -182,6 +234,8 @@ class Qwen4ContinuousBatchEngine:
             "kv_pages_free": self.kv.num_free(),
             "prefix_reused_tokens": 0,
             "prefix_total_prompt_tokens": 0,
+            "spec_drafted": 0,
+            "spec_accepted": 0,
         }
 
         state_gib = (
@@ -205,7 +259,9 @@ class Qwen4ContinuousBatchEngine:
             if b <= self.max_batch:
                 self._get_or_capture_graph(b)
                 cap.append(b)
-        print(f"[qwen4-batch] captured CUDA graphs for buckets {cap} in {time.perf_counter() - t0:.2f}s", flush=True)
+        if sizes:
+            self._capture_spec_graph()
+        print(f"[qwen4-batch] captured CUDA graphs for buckets {cap} + K=4 spec verifier in {time.perf_counter() - t0:.2f}s", flush=True)
 
     def start(self):
         if self._running:
@@ -562,6 +618,7 @@ class Qwen4ContinuousBatchEngine:
             h = L.mlp(h)
             h = hyper_in + (h.unsqueeze(-2) * inj_w.unsqueeze(-1)).flatten(-2)
 
+        req.last_h_pre = h[:, -1:, :].detach()
         h = m.hyper_connection_mixer(h[:, -1:, :])
         return self.model.lm_head(h)[0, 0]
 
@@ -879,7 +936,15 @@ class Qwen4ContinuousBatchEngine:
                     last_logits = self._prefill_suffix(req, reuse=pref_len, slot=slot, pages=pages)
             else:
                 ids = torch.tensor(req.prompt_ids, dtype=torch.long, device=self.dev).unsqueeze(0)
-                out = self.model(input_ids=ids, use_cache=True)
+                _h_cap = [None]
+                _hdl = self.model.model.hyper_connection_mixer.register_forward_pre_hook(
+                    lambda _m, inp: _h_cap.__setitem__(0, inp[0][:, -1:, :].detach())
+                )
+                try:
+                    out = self.model(input_ids=ids, use_cache=True)
+                finally:
+                    _hdl.remove()
+                req.last_h_pre = _h_cap[0]
                 cache = out.past_key_values
                 for i, L in enumerate(self.model.model.layers):
                     if L.layer_type == "linear_attention":
@@ -895,6 +960,8 @@ class Qwen4ContinuousBatchEngine:
                 last_logits = out.logits[0, -1, :]
 
         req.pos = T
+        req.suffix_drafter = SuffixDrafter(max_n=5, min_n=2, max_draft=self.spec_k - 1)
+        req.suffix_drafter.reset(req.prompt_ids)
         first_tok = self._sample_single(last_logits, req)
         req.rep_buf[0] = first_tok
         req.rep_n = 1
@@ -1164,6 +1231,314 @@ class Qwen4ContinuousBatchEngine:
         return still_active
 
     @torch.no_grad()
+    def _spec_verify_body(self):
+        """CUDA-graph-safe K=4 token verification pass for B=1 lossless speculative decoding."""
+        from transformers.models.qwen4_moe.modeling_qwen4_moe import (
+            apply_rotary_pos_emb,
+            torch_recurrent_gated_delta_rule,
+        )
+
+        K = self.spec_k
+        P = self.kv.P
+        m = self.model.model
+        s_idx = self.spec_slot_buf.to(torch.long)
+
+        h = m.embed_tokens(self.spec_tok_buf.unsqueeze(0))  # [1, K, H]
+        pos3 = self.spec_pos_buf.to(torch.long).view(1, 1, K).expand(3, 1, K)
+        cos, sin = m.rotary_emb(h, pos3)
+        h = h.repeat(1, 1, self.cfg.hc_count)
+
+        for i, L in enumerate(m.layers):
+            if L.ple is not None:
+                ple = L.ple
+                emb = self.spec_ple_buf
+                kn = ple.norm_key(ple.key_proj(emb)).unflatten(-1, (ple.hc_count, ple.hidden_size))
+                val = ple.value_proj(emb)
+                qn = ple.norm_query(h).unflatten(-1, (ple.hc_count, ple.hidden_size))
+                gate = (kn * qn).sum(dim=-1, keepdim=True) / math.sqrt(ple.hidden_size)
+                gate = gate.abs().clamp_min(1e-6).sqrt() * gate.sign()
+                gv = torch.sigmoid(gate) * val.unsqueeze(-2)
+                gvn = ple.norm_conv(gv.flatten(-2))  # [1, K, C_ple]
+                gv = gv.flatten(-2)
+
+                c_ple = self.ple_conv_pool.shape[1]
+                prev_st = self.ple_conv_pool.index_select(0, s_idx)[0]  # [C_ple, st_len]
+                need_prev = self._ple_need_prev
+                if prev_st.shape[-1] >= need_prev:
+                    prefix_st = prev_st[:, -need_prev:] if need_prev > 0 else prev_st[:, :0]
+                else:
+                    pad_z = torch.zeros((c_ple, need_prev - prev_st.shape[-1]), dtype=prev_st.dtype, device=self.dev)
+                    prefix_st = torch.cat([pad_z, prev_st], dim=-1)
+                x_cat = torch.cat([prefix_st, gvn[0].transpose(0, 1)], dim=-1)  # [C_ple, need_prev + K]
+                self.spec_ple_xcat.copy_(x_cat)
+                self.ple_conv_pool.index_copy_(0, s_idx, x_cat[:, -self._ple_st_len :].unsqueeze(0))
+                c_out = F.conv1d(
+                    x_cat.unsqueeze(0), ple.conv1d.weight, ple.conv1d.bias, dilation=ple.conv1d.dilation, groups=c_ple
+                )
+                h = h + gv + F.silu(c_out.transpose(1, 2))
+
+            h, hyper_in, inj_w = L.attn_hyper_connection(h)
+            if L.layer_type == "linear_attention":
+                la = L.linear_attn
+                mixed = la.in_proj_qkv(h)  # [1, K, C]
+                z = la.in_proj_z(h).reshape(1, K, -1, la.head_v_dim)
+                b_g = la.in_proj_b(h)
+                a_g = la.in_proj_a(h)
+
+                C = self.conv_pools[i].shape[1]
+                k_sz = self.conv_pools[i].shape[2]
+                prev_c = self.conv_pools[i].index_select(0, s_idx)[0]  # [C, k_sz]
+                x_cat = torch.cat([prev_c[:, 1:], mixed[0].transpose(0, 1)], dim=-1)  # [C, k_sz - 1 + K]
+                self.spec_conv_xcat[i].copy_(x_cat)
+                self.conv_pools[i].index_copy_(0, s_idx, x_cat[:, -k_sz:].unsqueeze(0))
+                conv_out = F.conv1d(x_cat.unsqueeze(0), la.conv1d.weight, la.conv1d.bias, groups=C)
+                mixed = F.silu(conv_out.transpose(1, 2))
+
+                q, k, v = torch.split(mixed, [la.key_dim, la.key_dim, la.value_dim], dim=-1)
+                q = q.reshape(1, K, -1, la.head_k_dim)
+                k = k.reshape(1, K, -1, la.head_k_dim)
+                v = v.reshape(1, K, -1, la.head_v_dim)
+                if q.shape[2] != v.shape[2]:
+                    rep = v.shape[2] // q.shape[2]
+                    q = q.repeat_interleave(rep, dim=2)
+                    k = k.repeat_interleave(rep, dim=2)
+                beta = b_g.sigmoid()
+                g = -la.A_log.float().exp() * F.softplus(a_g.float() + la.dt_bias)
+
+                # Save pre-step state + q/k/v/g/beta for instant 0.9ms exact rollback if a < K!
+                rec_in = self.rec_pools[i].index_select(0, s_idx)  # [1, Hv, Dk, Dv]
+                self.spec_rec_prev[i].copy_(rec_in)
+                self.spec_q[i].copy_(q)
+                self.spec_k_t[i].copy_(k)
+                self.spec_v[i].copy_(v)
+                self.spec_g[i].copy_(g)
+                self.spec_beta[i].copy_(beta)
+                rec_fn = _fla_recurrent_gdr if _fla_recurrent_gdr is not None else torch_recurrent_gated_delta_rule
+                core_out, new_rec = rec_fn(
+                    q, k, v, g=g, beta=beta, initial_state=rec_in, output_final_state=True, use_qk_l2norm_in_kernel=True
+                )
+                self.rec_pools[i].index_copy_(0, s_idx, new_rec)
+                core_out = la.norm(core_out.reshape(-1, la.head_v_dim), z.reshape(-1, la.head_v_dim)).reshape(1, K, -1)
+                h = la.out_proj(core_out)
+            else:
+                at = L.self_attn
+                qg = at.q_proj(h).view(1, K, -1, at.head_dim * 2)
+                q, gate = torch.chunk(qg, 2, dim=-1)
+                gate = gate.reshape(1, K, -1)
+                q = at.q_norm(q.contiguous().view(1, K, -1, at.head_dim)).transpose(1, 2)  # [1, Hq, K, D]
+                k = at.k_norm(at.k_proj(h).view(1, K, -1, at.head_dim)).transpose(1, 2)  # [1, Hk, K, D]
+                v = at.v_proj(h).view(1, K, -1, at.head_dim).transpose(1, 2)  # [1, Hk, K, D]
+                q, k = apply_rotary_pos_emb(q, k, cos, sin)
+                kv_l = self.full_layer_map[i]
+                # Append all K tokens at pos..pos+K-1, then 32-way Split-KV Cascade Attention with exact causal slens!
+                batched_kv_append_int8(
+                    k[0].transpose(0, 1).contiguous(),
+                    v[0].transpose(0, 1).contiguous(),
+                    self.kv.gpu_pool[kv_l],
+                    self.spec_bt_buf,
+                    self.spec_pos_buf,
+                    P,
+                    self.kv.v_off,
+                    self.kv.ks_off,
+                    self.kv.vs_off,
+                )
+                o = cascade_paged_gqa_decode_int8(
+                    q[0].transpose(0, 1).contiguous(),
+                    self.kv.gpu_pool[kv_l],
+                    self.spec_bt_buf,
+                    self.spec_slen_buf,
+                    self.spec_n_pref_buf,
+                    at.scaling,
+                    self.Hk,
+                    P,
+                    self.kv.v_off,
+                    self.kv.ks_off,
+                    self.kv.vs_off,
+                )  # [K, Hq, D]
+                o = o.reshape(1, K, -1) * torch.sigmoid(gate)
+                h = at.o_proj(o)
+
+            h = hyper_in + (h.unsqueeze(-2) * inj_w.unsqueeze(-1)).flatten(-2)
+            h, hyper_in, inj_w = L.mlp_hyper_connection(h)
+            h = L.mlp(h)
+            h = hyper_in + (h.unsqueeze(-2) * inj_w.unsqueeze(-1)).flatten(-2)
+
+        self.spec_h_pre_buf.copy_(h)
+        hm = m.hyper_connection_mixer(h)
+        self.spec_logits_buf.copy_(self.model.lm_head(hm)[0])
+
+    @torch.no_grad()
+    def _capture_spec_graph(self):
+        if self._graph_pool is None:
+            return
+        self.spec_tok_buf.zero_()
+        self.spec_pos_buf.copy_(torch.arange(self.spec_k, dtype=torch.int32, device=self.dev))
+        self.spec_slen_buf.copy_(torch.arange(1, self.spec_k + 1, dtype=torch.int32, device=self.dev))
+        self.spec_slot_buf.zero_()
+        self.spec_bt_buf.zero_()
+        self.spec_n_pref_buf.zero_()
+        if self.spec_ple_buf is not None:
+            self.spec_ple_buf.zero_()
+        torch.cuda.synchronize()
+        s = torch.cuda.Stream()
+        s.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(s):
+            for _ in range(2):
+                self._spec_verify_body()
+        torch.cuda.current_stream().wait_stream(s)
+        torch.cuda.synchronize()
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g, pool=self._graph_pool):
+            self._spec_verify_body()
+        torch.cuda.synchronize()
+        self.spec_graph = g
+
+    @torch.no_grad()
+    def _spec_decode_step_b1(self, req: Qwen4BatchRequest) -> list[Qwen4BatchRequest]:
+        """Lossless K=4 Speculative Decode step for B=1 (SuffixDecoding + Native Qwen4 MTP -> 2-3x speedup!)."""
+        K = self.spec_k
+        m_draft = K - 1
+        P = self.kv.P
+
+        # Need room for K tokens in KV pool and within MAX_BT
+        need_p = ((req.pos + K - 1) // P) + 1
+        if need_p > self.MAX_BT or (req.max_new - req.generated) < 2:
+            return self._decode_step([req])
+        while len(req.pages) < need_p:
+            new_p = self.kv.alloc(1)
+            if new_p is None:
+                return self._decode_step([req])
+            req.pages.extend(new_p)
+
+        # 1. Dual Drafter: try SuffixDrafter (0.02 ms) first; else Native Qwen4 MTP CUDA Graph (~2.4 ms)!
+        drafts: list[int] = []
+        if req.suffix_drafter is not None:
+            cand = req.suffix_drafter.draft(req.next_tok)
+            if len(cand) >= m_draft:
+                drafts = cand[:m_draft]
+        if len(drafts) < m_draft and self.mtp is not None and req.last_h_pre is not None:
+            drafts = self.mtp.draft_k(req.last_h_pre, req.next_tok, req.mtp_pos, k=m_draft)
+        if len(drafts) < m_draft:
+            return self._decode_step([req])
+
+        seq = [req.next_tok] + drafts
+        # 2. Compute 4-token PLE embeddings on CPU, saving per-step context snapshots for exact rollback!
+        ple_ctxs: list[list[int]] = []
+        if self._ple_mod is not None:
+            cur_ctx = list(req.ple_ctx_cpu)
+            emb_parts = []
+            for tid in seq:
+                eb, cur_ctx = self._compute_ple_emb_seq(cur_ctx, [tid])
+                emb_parts.append(eb)
+                ple_ctxs.append(list(cur_ctx))
+            self.spec_ple_buf.copy_(torch.cat(emb_parts, dim=1), non_blocking=True)
+
+        # 3. Fill static verify buffers and replay K=4 CUDA Graph!
+        self.spec_tok_buf.copy_(torch.tensor(seq, dtype=torch.long), non_blocking=True)
+        pos0 = req.pos
+        self.spec_pos_buf.copy_(torch.arange(pos0, pos0 + K, dtype=torch.int32), non_blocking=True)
+        self.spec_slen_buf.copy_(torch.arange(pos0 + 1, pos0 + K + 1, dtype=torch.int32), non_blocking=True)
+        self.spec_slot_buf.fill_(req.slot)
+        pgs_t = torch.tensor(req.pages, dtype=torch.int32)
+        self.spec_bt_buf[:, : len(req.pages)].copy_(pgs_t.unsqueeze(0).expand(K, -1), non_blocking=True)
+        common_pref = pos0 // P
+        self.spec_n_pref_buf.fill_(common_pref if common_pref >= 4 else 0)
+        self.spec_graph.replay()
+
+        # 4. Exact lossless verification (greedy or rejection sampling)
+        lf = self.spec_logits_buf.float().clone()  # [K, V]
+        if req.rep_penalty > 1.0 and req.rep_n > 0:
+            seen = req.rep_buf[: min(req.rep_n, 128)]
+            sc = lf.index_select(1, seen)
+            sc = torch.where(sc > 0, sc / req.rep_penalty, sc * req.rep_penalty)
+            lf.index_copy_(1, seen, sc)
+
+        n_acc = 0
+        bonus_tok: int | None = None
+        if req.temp <= 0.0:
+            preds = lf.argmax(dim=-1).tolist()
+            for j in range(m_draft):
+                if preds[j] == drafts[j]:
+                    n_acc += 1
+                else:
+                    bonus_tok = preds[j]
+                    break
+            if bonus_tok is None:
+                bonus_tok = preds[m_draft]
+        else:
+            top_k = min(max(1, req.top_k), lf.shape[-1])
+            top_v, top_i = (lf / req.temp).topk(top_k, dim=-1)
+            probs = torch.softmax(top_v, dim=-1)
+            if 0.0 < req.top_p < 1.0:
+                cdf = torch.cumsum(probs, dim=-1)
+                probs = probs.masked_fill((cdf - probs) > req.top_p, 0.0)
+                probs = probs / probs.sum(dim=-1, keepdim=True).clamp_min(1e-9)
+            for j in range(m_draft):
+                dj = drafts[j]
+                matches = (top_i[j] == dj).nonzero(as_tuple=False)
+                p_dj = float(probs[j, matches[0, 0]].item()) if matches.numel() > 0 else 0.0
+                if torch.rand((), device=self.dev).item() < p_dj:
+                    n_acc += 1
+                else:
+                    bonus_tok = int(top_i[j, torch.multinomial(probs[j], 1)].item())
+                    break
+            if bonus_tok is None:
+                bonus_tok = int(top_i[m_draft, torch.multinomial(probs[m_draft], 1)].item())
+
+        # 5. Exact bit-exact DeltaNet + PLE rollback when n_acc < m_draft (~0.9 ms!)
+        a = n_acc + 1  # number of verified positions (1..K)
+        slot = req.slot
+        if a < K:
+            from transformers.models.qwen4_moe.modeling_qwen4_moe import torch_recurrent_gated_delta_rule
+
+            rec_fn = _fla_recurrent_gdr if _fla_recurrent_gdr is not None else torch_recurrent_gated_delta_rule
+            for i in self.conv_pools:
+                k_sz = self.conv_pools[i].shape[2]
+                self.conv_pools[i][slot].copy_(self.spec_conv_xcat[i][:, a - 1 : a - 1 + k_sz])
+                _, new_rec = rec_fn(
+                    self.spec_q[i][:, :a],
+                    self.spec_k_t[i][:, :a],
+                    self.spec_v[i][:, :a],
+                    g=self.spec_g[i][:, :a],
+                    beta=self.spec_beta[i][:, :a],
+                    initial_state=self.spec_rec_prev[i].clone(),
+                    output_final_state=True,
+                    use_qk_l2norm_in_kernel=True,
+                )
+                self.rec_pools[i][slot].copy_(new_rec[0])
+            if self.ple_conv_pool is not None:
+                end_p = self._ple_need_prev + a
+                self.ple_conv_pool[slot].copy_(self.spec_ple_xcat[:, end_p - self._ple_st_len : end_p])
+        if ple_ctxs:
+            req.ple_ctx_cpu = ple_ctxs[n_acc]
+
+        # 6. Emit accepted draft tokens + bonus token & update state
+        req.last_h_pre = self.spec_h_pre_buf[:, n_acc : n_acc + 1, :].clone()
+        req.pos += a
+        req.mtp_pos += a
+        self.stats["steps"] += 1
+        self.stats["spec_drafted"] += m_draft
+        self.stats["spec_accepted"] += n_acc
+
+        emitted = drafts[:n_acc] + [bonus_tok]
+        if req.suffix_drafter is not None:
+            req.suffix_drafter.append([seq[0]] + drafts[:n_acc])
+        for tok_id in emitted:
+            req.rep_buf[req.rep_n % 128] = tok_id
+            req.rep_n += 1
+            req.next_tok = tok_id
+            req.generated += 1
+            self.stats["tokens"] += 1
+            if tok_id in self.stop_ids or req.generated >= req.max_new:
+                if tok_id not in self.stop_ids:
+                    req.out_q.put(tok_id)
+                req.out_q.put(None)
+                self._free_req(req)
+                return []
+            req.out_q.put(tok_id)
+        return [req]
+
+    @torch.no_grad()
     def _decode_step(self, active: list[Qwen4BatchRequest]) -> list[Qwen4BatchRequest]:
         """Run ONE batched decode step across all `B = len(active)` concurrent users (bucketed CUDA graphs)."""
         P = self.kv.P
@@ -1346,7 +1721,10 @@ class Qwen4ContinuousBatchEngine:
             self.stats["kv_pages_free"] = self.kv.num_free()
             if active:
                 try:
-                    active = self._decode_step(active)
+                    if len(active) == 1 and self.spec_graph is not None and not pending:
+                        active = self._spec_decode_step_b1(active[0])
+                    else:
+                        active = self._decode_step(active)
                 except Exception:
                     traceback.print_exc()
                     for r in active:

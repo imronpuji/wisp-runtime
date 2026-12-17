@@ -37,6 +37,7 @@ from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 
 from wisp.qwen4 import load_qwen4_wisp
 from wisp.qwen4_batch import Qwen4ContinuousBatchEngine
+from wisp.qwen4_mtp import WispQwen4MTP
 
 app = FastAPI(title="WiSP Runtime — Qwen4-35B-A3B Production API")
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
@@ -371,12 +372,14 @@ def main():
     ap.add_argument("--kv-pages", type=int, default=1280)
     ap.add_argument("--max-seq", type=int, default=32768)
     ap.add_argument("--warmup", default="1,5,10,20,40", help="Comma-separated CUDA graph buckets to pre-capture")
+    ap.add_argument("--no-mtp", action="store_true", help="Disable native Qwen4 MTP speculative decoding")
     ap.add_argument("--api-key", default=os.environ.get("WISP_API_KEY", ""), help="Optional Bearer API key")
     ap.add_argument("--port", type=int, default=8001)
     ap.add_argument("--host", default="0.0.0.0")
     a = ap.parse_args()
 
     model, tok, gpu_pool = load_qwen4_wisp(a.model, a.stores, bits=a.bits)
+    mtp = None if a.no_mtp else WispQwen4MTP(a.model, model, a.stores)
     stop_ids = set()
     eos = model.config.eos_token_id
     if isinstance(eos, list):
@@ -387,7 +390,7 @@ def main():
         stop_ids.add(int(tok.eos_token_id))
 
     engine = Qwen4ContinuousBatchEngine(
-        model, tok, stop_ids=stop_ids, max_batch=a.max_batch, kv_pages=a.kv_pages
+        model, tok, stop_ids=stop_ids, max_batch=a.max_batch, kv_pages=a.kv_pages, mtp=mtp
     )
     if a.warmup.strip():
         sizes = tuple(int(x) for x in a.warmup.split(",") if x.strip())
