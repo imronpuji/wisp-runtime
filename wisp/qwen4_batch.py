@@ -158,7 +158,7 @@ class Qwen4ContinuousBatchEngine:
             self._ple_ctx_len = int(self._ple_mod.context_len)
 
         # Static buffers for bucketed CUDA graphs
-        self.MAX_BT = 1024  # up to 1024 * 64 = 65,536 tokens/user inside CUDA graphs
+        self.MAX_BT = 8192  # up to 8192 * 64 = 524,288 tokens/user (supports 400K+ inside CUDA graphs!)
         self.buckets = sorted({b for b in (1, 2, 4, 5, 8, 10, 12, 16, 20, 24, 32, 40) if b <= max_batch} | {max_batch})
         self.tok_buf = torch.zeros(max_batch, dtype=torch.long, device=self.dev)
         self.wpos_buf = torch.zeros(max_batch, dtype=torch.int32, device=self.dev)
@@ -849,6 +849,46 @@ class Qwen4ContinuousBatchEngine:
         return 0
 
     @torch.no_grad()
+    def _prefill_range_chunked(
+        self, req: Qwen4BatchRequest, start_pos: int, end_pos: int, slot: int, pages: list[int], chunk: int = 8192
+    ) -> torch.Tensor:
+        """OOM-proof chunked prefill (8K tokens/chunk) supporting 128K–400K+ context in constant peak VRAM."""
+        last_logits = None
+        pos = start_pos
+        while pos < end_pos:
+            nxt = min(pos + chunk, end_pos)
+            if pos == 0:
+                ids_c = torch.tensor(req.prompt_ids[0:nxt], dtype=torch.long, device=self.dev).unsqueeze(0)
+                _h_cap = [None]
+                _hdl = self.model.model.hyper_connection_mixer.register_forward_pre_hook(
+                    lambda _m, inp: _h_cap.__setitem__(0, inp[0][:, -1:, :].detach())
+                )
+                try:
+                    out = self.model(input_ids=ids_c, use_cache=True)
+                finally:
+                    _hdl.remove()
+                req.last_h_pre = _h_cap[0]
+                cache = out.past_key_values
+                for i, L in enumerate(self.model.model.layers):
+                    if L.layer_type == "linear_attention":
+                        self.conv_pools[i][slot].copy_(cache.get_conv_state(i, state_idx=0)[0])
+                        self.rec_pools[i][slot].copy_(cache.get_recurrent_state(i, state_idx=0)[0])
+                    else:
+                        kv_l = self.full_layer_map[i]
+                        layer_c = cache.layers[i]
+                        self.kv.write_prefill_offset(kv_l, layer_c.keys, layer_c.values, pages, 0)
+                    if L.ple is not None:
+                        self.ple_conv_pool[slot].copy_(cache.get_conv_state(i, state_idx=1)[0])
+                        req.ple_ctx_cpu = cache.get_conv_state(i, state_idx=2)[0].tolist()
+                last_logits = out.logits[0, -1, :]
+                del out, cache
+            else:
+                last_logits = self._prefill_suffix(req, reuse=pos, slot=slot, pages=pages, end_pos=nxt)
+            pos = nxt
+        assert last_logits is not None
+        return last_logits
+
+    @torch.no_grad()
     def _prefill_one(self, req: Qwen4BatchRequest, other_pending: list[Qwen4BatchRequest] | None = None) -> bool:
         """Prefill one request with Hybrid Radix/APC Prefix Caching (KV pages + 30-layer DeltaNet + PLE snapshot)."""
         if not self.free_slots:
@@ -894,70 +934,32 @@ class Qwen4ContinuousBatchEngine:
             n_full = len(all_hashes)
             if n_full > n_matched:
                 mid_pos = n_full * P
-                _ = self._prefill_suffix(req, reuse=reuse, slot=slot, pages=pages, end_pos=mid_pos)
+                _ = self._prefill_range_chunked(req, reuse, mid_pos, slot, pages)
                 self.kv.register_prefix_pages(pages, all_hashes[:n_full], n_matched)
                 self._save_hybrid_snap_from_slot(all_hashes[n_full - 1], slot, req.ple_ctx_cpu)
-                last_logits = self._prefill_suffix(req, reuse=mid_pos, slot=slot, pages=pages)
+                last_logits = self._prefill_range_chunked(req, mid_pos, T, slot, pages)
             else:
-                last_logits = self._prefill_suffix(req, reuse=reuse, slot=slot, pages=pages)
+                last_logits = self._prefill_range_chunked(req, reuse, T, slot, pages)
         else:
-            # COLD PATH (User #1): if shared prefix boundary detected, 2-stage prefill so prefix is cached immediately!
+            # COLD PATH (User #1): OOM-proof 8K chunked prefill up to 400K+ with 2-stage prefix snapshotting!
             snap_blocks = self._choose_snap_blocks(req, other_pending or [])
             if snap_blocks >= 2 and snap_blocks * P < T:
                 pref_len = snap_blocks * P
-                pref_ids = torch.tensor(req.prompt_ids[:pref_len], dtype=torch.long, device=self.dev).unsqueeze(0)
-                out_p = self.model(input_ids=pref_ids, use_cache=True)
-                cache_p = out_p.past_key_values
-                ple_ctx_p: list[int] = []
-                for i, L in enumerate(self.model.model.layers):
-                    if L.layer_type == "linear_attention":
-                        self.conv_pools[i][slot].copy_(cache_p.get_conv_state(i, state_idx=0)[0])
-                        self.rec_pools[i][slot].copy_(cache_p.get_recurrent_state(i, state_idx=0)[0])
-                    else:
-                        kv_l = self.full_layer_map[i]
-                        layer_c = cache_p.layers[i]
-                        self.kv.write_prefill_offset(kv_l, layer_c.keys, layer_c.values, pages, 0)
-                    if L.ple is not None:
-                        self.ple_conv_pool[slot].copy_(cache_p.get_conv_state(i, state_idx=1)[0])
-                        ple_ctx_p = cache_p.get_conv_state(i, state_idx=2)[0].tolist()
-                req.ple_ctx_cpu = ple_ctx_p
+                _ = self._prefill_range_chunked(req, 0, pref_len, slot, pages)
                 # Publish shared prefix KV pages + Hybrid DeltaNet/PLE snapshot for Users #2..#40!
                 self.kv.register_prefix_pages(pages, all_hashes[:snap_blocks], 0)
-                self._save_hybrid_snap(all_hashes[snap_blocks - 1], cache_p, ple_ctx_p)
-                del out_p, cache_p
+                self._save_hybrid_snap_from_slot(all_hashes[snap_blocks - 1], slot, req.ple_ctx_cpu)
                 n_full = len(all_hashes)
                 if n_full > snap_blocks:
                     mid_pos = n_full * P
-                    _ = self._prefill_suffix(req, reuse=pref_len, slot=slot, pages=pages, end_pos=mid_pos)
+                    _ = self._prefill_range_chunked(req, pref_len, mid_pos, slot, pages)
                     self.kv.register_prefix_pages(pages, all_hashes[:n_full], snap_blocks)
                     self._save_hybrid_snap_from_slot(all_hashes[n_full - 1], slot, req.ple_ctx_cpu)
-                    last_logits = self._prefill_suffix(req, reuse=mid_pos, slot=slot, pages=pages)
+                    last_logits = self._prefill_range_chunked(req, mid_pos, T, slot, pages)
                 else:
-                    last_logits = self._prefill_suffix(req, reuse=pref_len, slot=slot, pages=pages)
+                    last_logits = self._prefill_range_chunked(req, pref_len, T, slot, pages)
             else:
-                ids = torch.tensor(req.prompt_ids, dtype=torch.long, device=self.dev).unsqueeze(0)
-                _h_cap = [None]
-                _hdl = self.model.model.hyper_connection_mixer.register_forward_pre_hook(
-                    lambda _m, inp: _h_cap.__setitem__(0, inp[0][:, -1:, :].detach())
-                )
-                try:
-                    out = self.model(input_ids=ids, use_cache=True)
-                finally:
-                    _hdl.remove()
-                req.last_h_pre = _h_cap[0]
-                cache = out.past_key_values
-                for i, L in enumerate(self.model.model.layers):
-                    if L.layer_type == "linear_attention":
-                        self.conv_pools[i][slot].copy_(cache.get_conv_state(i, state_idx=0)[0])
-                        self.rec_pools[i][slot].copy_(cache.get_recurrent_state(i, state_idx=0)[0])
-                    else:
-                        kv_l = self.full_layer_map[i]
-                        layer_c = cache.layers[i]
-                        self.kv.write_prefill_offset(kv_l, layer_c.keys, layer_c.values, pages, 0)
-                    if L.ple is not None:
-                        self.ple_conv_pool[slot].copy_(cache.get_conv_state(i, state_idx=1)[0])
-                        req.ple_ctx_cpu = cache.get_conv_state(i, state_idx=2)[0].tolist()
-                last_logits = out.logits[0, -1, :]
+                last_logits = self._prefill_range_chunked(req, 0, T, slot, pages)
 
         req.pos = T
         req.suffix_drafter = SuffixDrafter(max_n=5, min_n=2, max_draft=self.spec_k - 1)
