@@ -2308,6 +2308,26 @@ def cascade_paged_gqa_decode_int8(
     """Hydragen / Cascade Shared-Prefix Tensor-Core Paged INT8 GQA decode (100% CUDA-graph safe!)."""
     B, Hq, D = q.shape
     G = Hq // hk
+    max_b = 16 if D >= 256 else 64
+    if B > max_b:
+        outs = [
+            cascade_paged_gqa_decode_int8(
+                q[b0 : b0 + max_b],
+                pool_l,
+                block_tables[b0 : b0 + max_b],
+                seq_lens[b0 : b0 + max_b],
+                n_pref_t,
+                scale,
+                hk,
+                page_size,
+                v_off,
+                ks_off,
+                vs_off,
+                num_splits,
+            )
+            for b0 in range(0, B, max_b)
+        ]
+        return torch.cat(outs, dim=0)
     b_pad = 16 if B <= 16 else (32 if B <= 32 else 64)
     p_acc = torch.empty((B, Hq, num_splits, D), dtype=torch.float32, device=q.device)
     p_m = torch.empty((B, Hq, num_splits), dtype=torch.float32, device=q.device)
@@ -2371,7 +2391,8 @@ def cascade_prefix_attn_int8(
     Tq, Hq, D = q.shape
     G = Hq // hk
     q_c = q.contiguous()
-    if Tq <= 64:
+    max_tq = 16 if D >= 256 else 64
+    if Tq <= max_tq:
         b_pad = 16 if Tq <= 16 else (32 if Tq <= 32 else 64)
         p_acc = torch.empty((Tq, Hq, num_splits, D), dtype=torch.float32, device=q.device)
         p_m = torch.empty((Tq, Hq, num_splits), dtype=torch.float32, device=q.device)
@@ -2404,11 +2425,11 @@ def cascade_prefix_attn_int8(
         o_pref = (w.unsqueeze(-1) * p_acc).sum(dim=-2) / l_tot.unsqueeze(-1)
         lse_pref = m_max + torch.log(l_tot)
         return o_pref.transpose(0, 1).unsqueeze(0), lse_pref.transpose(0, 1).unsqueeze(0)
-    # Tile in chunks of 64 for 64 < Tq <= 128+
+    # Tile in chunks of max_tq
     outs, lses = [], []
-    for t0 in range(0, Tq, 64):
+    for t0 in range(0, Tq, max_tq):
         o_i, l_i = cascade_prefix_attn_int8(
-            q_c[t0 : t0 + 64], pool_l, pref_pages_t, n_pref_t, scale, hk, page_size, v_off, ks_off, vs_off, num_splits
+            q_c[t0 : t0 + max_tq], pool_l, pref_pages_t, n_pref_t, scale, hk, page_size, v_off, ks_off, vs_off, num_splits
         )
         outs.append(o_i)
         lses.append(l_i)

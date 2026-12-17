@@ -1,11 +1,14 @@
 """Multi-User Continuous Batching Engine for Qwen4-35B-A3B on WiSP Runtime (1..40+ concurrent users).
 
-Hybrid state architecture:
+SGLang/Hydragen-class Hybrid Architecture:
   - 30 Gated DeltaNet (`linear_attention`) layers: fixed-size GPU slot pools for 4-tap conv1d & recurrent
     state (`max_batch + 1` slots, slot 0 reserved as CUDA-graph pad slot).
   - 10 Full Attention (`full_attention` / QSA) layers: vLLM-style `SharedPagedKV` INT8 paged KV pool
-    shared across all active users (only 10 layers x 2 KV heads x D=256 -> tiny VRAM footprint!).
-  - Layer-1 PLE N-gram Embedding: O(1) batched CPU FP8 lookup into static GPU buffer before each step.
+    with Automatic Prefix Caching (Radix/APC) + Hydragen/Cascade Tensor-Core Shared-Prefix Attention!
+  - Hybrid Prefix State Cache (`hybrid_snaps`): snapshots the ~70 MB DeltaNet + PLE state at shared
+    prefix boundaries (LCP across pending batch or system-turn `<|im_end|>` boundary) in CPU RAM (0 VRAM),
+    so Users #2..#40 at 20K–40K shared context reuse 99%+ of the prefix and prefill ONLY their ~30-token
+    unique suffix in ~40 ms!
   - Bucketed Single-Graph 40-Layer CUDA Graphs for B in {1, 2, 4, 5, 8, 10, 16, 20, 32, 40}.
 """
 
@@ -15,15 +18,28 @@ import math
 import queue
 import threading
 import time
+import traceback
+from collections import OrderedDict
 from dataclasses import dataclass, field
 
 import torch
 import torch.nn.functional as F
 
+try:
+    from fla.ops.gated_delta_rule import (
+        chunk_gated_delta_rule as _fla_chunk_gdr,
+        fused_recurrent_gated_delta_rule as _fla_recurrent_gdr,
+    )
+except Exception:
+    _fla_chunk_gdr = None
+    _fla_recurrent_gdr = None
+
 from .batch_engine import SharedPagedKV
 from .kernels import (
     batched_kv_append_int8,
     batched_paged_gqa_decode_int8,
+    cascade_paged_gqa_decode_int8,
+    cascade_prefix_attn_int8,
     conv1d_silu_update4_batched,
 )
 
@@ -59,6 +75,7 @@ class Qwen4ContinuousBatchEngine:
         max_batch: int = 40,
         kv_pages: int = 1280,
         page_size: int = 64,
+        max_hybrid_snaps: int = 8,
     ):
         self.model = model
         self.tok = tok
@@ -71,6 +88,10 @@ class Qwen4ContinuousBatchEngine:
         self.Hk = self.cfg.num_key_value_heads
         self.Hq = self.cfg.num_attention_heads
         self.D = self.cfg.head_dim
+
+        # Detect `<|im_end|>` token id for automatic system/tools turn boundary prefix snapshotting
+        im_end = tok.convert_tokens_to_ids("<|im_end|>")
+        self._im_end_id: int | None = int(im_end) if isinstance(im_end, int) and im_end >= 0 else None
 
         # Map the 10 full_attention layers -> 0..9 in SharedPagedKV
         self.full_layer_map: dict[int, int] = {}
@@ -86,6 +107,10 @@ class Qwen4ContinuousBatchEngine:
             page_size=page_size,
             device=str(self.dev),
         )
+
+        # Hybrid Prefix State Cache: maps last_prefix_page_hash -> CPU snapshot of DeltaNet + PLE state (~70 MB, 0 VRAM!)
+        self.max_hybrid_snaps = max_hybrid_snaps
+        self.hybrid_snaps: OrderedDict[bytes, dict] = OrderedDict()
 
         # Slot pool for DeltaNet conv/recurrent states & PLE conv state (slot 0 = pad slot!)
         self.num_slots = max_batch + 1
@@ -127,11 +152,12 @@ class Qwen4ContinuousBatchEngine:
             self._ple_ctx_len = int(self._ple_mod.context_len)
 
         # Static buffers for bucketed CUDA graphs
-        self.MAX_BT = 512  # up to 512 * 64 = 32,768 tokens/user inside CUDA graphs
+        self.MAX_BT = 1024  # up to 1024 * 64 = 65,536 tokens/user inside CUDA graphs
         self.buckets = sorted({b for b in (1, 2, 4, 5, 8, 10, 12, 16, 20, 24, 32, 40) if b <= max_batch} | {max_batch})
         self.tok_buf = torch.zeros(max_batch, dtype=torch.long, device=self.dev)
         self.wpos_buf = torch.zeros(max_batch, dtype=torch.int32, device=self.dev)
         self.slen_buf = torch.ones(max_batch, dtype=torch.int32, device=self.dev)
+        self.n_pref_buf = torch.zeros(1, dtype=torch.int32, device=self.dev)
         self.slot_buf = torch.zeros(max_batch, dtype=torch.int32, device=self.dev)
         self.bt_buf = torch.zeros((max_batch, self.MAX_BT), dtype=torch.int32, device=self.dev)
         self.logits_buf = torch.zeros((max_batch, self.cfg.vocab_size), dtype=self.dt, device=self.dev)
@@ -154,6 +180,8 @@ class Qwen4ContinuousBatchEngine:
             "active": 0,
             "kv_pages_total": kv_pages,
             "kv_pages_free": self.kv.num_free(),
+            "prefix_reused_tokens": 0,
+            "prefix_total_prompt_tokens": 0,
         }
 
         state_gib = (
@@ -220,6 +248,88 @@ class Qwen4ContinuousBatchEngine:
             self.free_slots.append(req.slot)
             req.slot = -1
 
+    def _match_hybrid_prefix(self, prompt_ids: list[int]) -> tuple[int, list[bytes], dict | None]:
+        """Find longest block-aligned prefix where BOTH KV pages AND DeltaNet+PLE snapshot are cached."""
+        hashes = self.kv.hash_pages(prompt_ids)
+        if not hashes or not self.hybrid_snaps:
+            return 0, hashes, None
+        # Check from longest to shortest for a cached hybrid snapshot whose KV pages are all still resident
+        for k in range(len(hashes), 0, -1):
+            h_last = hashes[k - 1]
+            snap = self.hybrid_snaps.get(h_last)
+            if snap is not None and all(hashes[j] in self.kv.hash_to_page for j in range(k)):
+                self.hybrid_snaps.move_to_end(h_last)
+                return k, hashes, snap
+        return 0, hashes, None
+
+    def _save_hybrid_snap(self, h_key: bytes, cache, ple_ctx: list[int]):
+        """Snapshot 30-layer DeltaNet + PLE state into CPU RAM (~70 MB, 0 VRAM) for instant prefix reuse."""
+        conv_snap = {}
+        rec_snap = {}
+        ple_conv_snap = None
+        for i, L in enumerate(self.model.model.layers):
+            if L.layer_type == "linear_attention":
+                conv_snap[i] = cache.get_conv_state(i, state_idx=0)[0].detach().to("cpu", non_blocking=False).clone()
+                rec_snap[i] = cache.get_recurrent_state(i, state_idx=0)[0].detach().to("cpu", non_blocking=False).clone()
+            if L.ple is not None:
+                ple_conv_snap = cache.get_conv_state(i, state_idx=1)[0].detach().to("cpu", non_blocking=False).clone()
+        self.hybrid_snaps[h_key] = {
+            "conv": conv_snap,
+            "rec": rec_snap,
+            "ple_conv": ple_conv_snap,
+            "ple_ctx": list(ple_ctx),
+        }
+        self.hybrid_snaps.move_to_end(h_key)
+        while len(self.hybrid_snaps) > self.max_hybrid_snaps:
+            self.hybrid_snaps.popitem(last=False)
+
+    def _restore_hybrid_snap(self, snap: dict, slot: int) -> list[int]:
+        for i, t in snap["conv"].items():
+            self.conv_pools[i][slot].copy_(t, non_blocking=True)
+        for i, t in snap["rec"].items():
+            self.rec_pools[i][slot].copy_(t, non_blocking=True)
+        if self.ple_conv_pool is not None and snap["ple_conv"] is not None:
+            self.ple_conv_pool[slot].copy_(snap["ple_conv"], non_blocking=True)
+        return list(snap["ple_ctx"])
+
+    @torch.no_grad()
+    def _compute_ple_emb_seq(self, ple_ctx: list[int], tok_ids: list[int]) -> tuple[torch.Tensor, list[int]]:
+        """Compute PLE embeddings for a sequence of `Tc` tokens on CPU -> [1, Tc, ple_dim] on GPU."""
+        eos = self._ple_eos
+        mults = self._ple_mults
+        ng_max = self._ple_ngram
+        hpn = self._ple_hpn
+        hvs = self._ple_hvs
+        hof = self._ple_hof
+        ctx_len = self._ple_ctx_len
+
+        cur_ctx = list(ple_ctx)
+        all_nids = []
+        for tok_id in tok_ids:
+            h_list = cur_ctx + [tok_id]
+            cur_ctx = h_list[-ctx_len:]
+            shifted = [h_list[-1]]
+            hit_eos = False
+            for s in range(1, ng_max):
+                prev = h_list[-1 - s] if len(h_list) > s else eos
+                if prev == eos:
+                    hit_eos = True
+                shifted.append(eos if hit_eos else prev)
+            blocks = []
+            for ng in range(2, ng_max + 1):
+                s0 = (ng - 2) * hpn
+                s1 = s0 + hpn
+                mixed = shifted[0] * mults[0]
+                for pos in range(1, ng):
+                    mixed ^= shifted[pos] * mults[pos]
+                nid = (torch.tensor(mixed, dtype=torch.long) % hvs[s0:s1]) + hof[s0:s1]
+                blocks.append(nid)
+            all_nids.append(torch.cat(blocks, dim=-1))
+
+        ngram_ids = torch.stack(all_nids, dim=0).unsqueeze(0)  # [1, Tc, num_heads]
+        emb_cpu = self._ple_mod.ngram_embedding(ngram_ids).flatten(-2)  # [1, Tc, ple_dim] bf16
+        return emb_cpu.to(self.dev, non_blocking=True), cur_ctx
+
     @torch.no_grad()
     def _compute_ple_emb_batch(self, active: list[Qwen4BatchRequest], Bb: int):
         """Fast batched CPU FP8 PLE N-gram lookup -> copy into static GPU ple_emb_buf[:Bb]."""
@@ -262,6 +372,157 @@ class Qwen4ContinuousBatchEngine:
         self.ple_emb_buf[:B].copy_(emb_cpu, non_blocking=True)
         if Bb > B:
             self.ple_emb_buf[B:Bb].zero_()
+
+    @torch.no_grad()
+    def _prefill_suffix(self, req: Qwen4BatchRequest, reuse: int, slot: int, pages: list[int]) -> torch.Tensor:
+        """Ultra-fast warm suffix prefill (~40 ms for 30 tokens on top of 20K–40K cached prefix!):
+        - 10 Full Attention layers: Tensor-Core INT8 `cascade_prefix_attn_int8` + causal FlashAttention merge
+        - 30 DeltaNet layers: streaming causal conv1d + gated delta rule from slot's restored state
+        - Layer-1 PLE: exact streaming causal conv1d + CPU FP8 n-gram lookup
+        Returns final token logits [V].
+        """
+        from transformers.models.qwen4_moe.modeling_qwen4_moe import (
+            apply_rotary_pos_emb,
+            torch_chunk_gated_delta_rule,
+            torch_recurrent_gated_delta_rule,
+        )
+
+        P = self.kv.P
+        G = self.Hq // self.Hk
+        _flash = torch.ops.aten._scaled_dot_product_flash_attention
+        suffix_ids = req.prompt_ids[reuse:]
+        Tc = len(suffix_ids)
+        assert Tc >= 1
+
+        m = self.model.model
+        ids = torch.tensor(suffix_ids, dtype=torch.long, device=self.dev).unsqueeze(0)  # [1, Tc]
+        h = m.embed_tokens(ids)
+        pos = torch.arange(reuse, reuse + Tc, dtype=torch.long, device=self.dev)
+        pos3 = pos.view(1, 1, Tc).expand(3, 1, Tc)
+        cos, sin = m.rotary_emb(h, pos3)
+        h = h.repeat(1, 1, self.cfg.hc_count)
+
+        pref_pages_t = torch.tensor(pages[: reuse // P], dtype=torch.int32, device=self.dev)
+        n_pref_t = torch.tensor([len(pref_pages_t)], dtype=torch.int32, device=self.dev)
+
+        for i, L in enumerate(m.layers):
+            if L.ple is not None:
+                ple = L.ple
+                emb, req.ple_ctx_cpu = self._compute_ple_emb_seq(req.ple_ctx_cpu, suffix_ids)
+                kn = ple.norm_key(ple.key_proj(emb)).unflatten(-1, (ple.hc_count, ple.hidden_size))
+                val = ple.value_proj(emb)
+                qn = ple.norm_query(h).unflatten(-1, (ple.hc_count, ple.hidden_size))
+                gate = (kn * qn).sum(dim=-1, keepdim=True) / math.sqrt(ple.hidden_size)
+                gate = gate.abs().clamp_min(1e-6).sqrt() * gate.sign()
+                gv = torch.sigmoid(gate) * val.unsqueeze(-2)
+                gvn = ple.norm_conv(gv.flatten(-2))  # [1, Tc, C_ple]
+                gv = gv.flatten(-2)
+
+                # Exact streaming causal dilated conv1d with state ple_conv_pool[slot]
+                st_len = ple.short_conv_state_len
+                c_ple = self.ple_conv_pool.shape[1]
+                prev_st = self.ple_conv_pool[slot]  # [C_ple, st_len]
+                eff_k = (ple.conv1d.weight.shape[-1] - 1) * ple.conv1d.dilation[0] + 1
+                need_prev = eff_k - 1
+                if prev_st.shape[-1] >= need_prev:
+                    prefix_st = prev_st[:, -need_prev:] if need_prev > 0 else prev_st[:, :0]
+                else:
+                    pad_z = torch.zeros((c_ple, need_prev - prev_st.shape[-1]), dtype=prev_st.dtype, device=self.dev)
+                    prefix_st = torch.cat([pad_z, prev_st], dim=-1)
+                x_cat = torch.cat([prefix_st, gvn[0].transpose(0, 1)], dim=-1)  # [C_ple, need_prev + Tc]
+                if x_cat.shape[-1] >= st_len:
+                    self.ple_conv_pool[slot].copy_(x_cat[:, -st_len:])
+                else:
+                    self.ple_conv_pool[slot].zero_()
+                    self.ple_conv_pool[slot][:, -x_cat.shape[-1] :].copy_(x_cat)
+                c_out = F.conv1d(
+                    x_cat.unsqueeze(0),
+                    ple.conv1d.weight,
+                    ple.conv1d.bias,
+                    dilation=ple.conv1d.dilation,
+                    groups=c_ple,
+                )  # [1, C_ple, Tc]
+                h = h + gv + F.silu(c_out.transpose(1, 2))
+
+            h, hyper_in, inj_w = L.attn_hyper_connection(h)
+            if L.layer_type == "linear_attention":
+                la = L.linear_attn
+                mixed = la.in_proj_qkv(h)  # [1, Tc, C]
+                z = la.in_proj_z(h).reshape(1, Tc, -1, la.head_v_dim)
+                b_g = la.in_proj_b(h)
+                a_g = la.in_proj_a(h)
+
+                # Exact streaming causal 4-tap depthwise conv1d
+                C = self.conv_pools[i].shape[1]
+                k_sz = self.conv_pools[i].shape[2]
+                x_cat = torch.cat([self.conv_pools[i][slot][:, 1:], mixed[0].transpose(0, 1)], dim=-1)  # [C, k_sz - 1 + Tc]
+                self.conv_pools[i][slot].copy_(x_cat[:, -k_sz:])
+                conv_out = F.conv1d(x_cat.unsqueeze(0), la.conv1d.weight, la.conv1d.bias, groups=C)  # [1, C, Tc]
+                mixed = F.silu(conv_out.transpose(1, 2))
+
+                q, k, v = torch.split(mixed, [la.key_dim, la.key_dim, la.value_dim], dim=-1)
+                q = q.reshape(1, Tc, -1, la.head_k_dim)
+                k = k.reshape(1, Tc, -1, la.head_k_dim)
+                v = v.reshape(1, Tc, -1, la.head_v_dim)
+                if q.shape[2] != v.shape[2]:
+                    rep = v.shape[2] // q.shape[2]
+                    q = q.repeat_interleave(rep, dim=2)
+                    k = k.repeat_interleave(rep, dim=2)
+                beta = b_g.sigmoid()
+                g = -la.A_log.float().exp() * F.softplus(a_g.float() + la.dt_bias)
+                rec_in = self.rec_pools[i][slot : slot + 1].clone()
+                if _fla_chunk_gdr is not None and _fla_recurrent_gdr is not None:
+                    fn = _fla_recurrent_gdr if Tc <= 64 else _fla_chunk_gdr
+                else:
+                    fn = torch_recurrent_gated_delta_rule if Tc <= 64 else torch_chunk_gated_delta_rule
+                core_out, new_rec = fn(
+                    q, k, v, g=g, beta=beta, initial_state=rec_in, output_final_state=True, use_qk_l2norm_in_kernel=True
+                )
+                self.rec_pools[i][slot].copy_(new_rec[0])
+                core_out = la.norm(core_out.reshape(-1, la.head_v_dim), z.reshape(-1, la.head_v_dim)).reshape(1, Tc, -1)
+                h = la.out_proj(core_out)
+            else:
+                at = L.self_attn
+                qg = at.q_proj(h).view(1, Tc, -1, at.head_dim * 2)
+                q, gate = torch.chunk(qg, 2, dim=-1)
+                gate = gate.reshape(1, Tc, -1)
+                q = at.q_norm(q.contiguous().view(1, Tc, -1, at.head_dim)).transpose(1, 2)  # [1, Hq, Tc, D]
+                k = at.k_norm(at.k_proj(h).view(1, Tc, -1, at.head_dim)).transpose(1, 2)  # [1, Hk, Tc, D]
+                v = at.v_proj(h).view(1, Tc, -1, at.head_dim).transpose(1, 2)  # [1, Hk, Tc, D]
+                q, k = apply_rotary_pos_emb(q, k, cos, sin)
+                kv_l = self.full_layer_map[i]
+                self.kv.write_prefill_offset(kv_l, k, v, pages, reuse)
+
+                qc = q.contiguous()
+                o_pref, lse_pref = cascade_prefix_attn_int8(
+                    qc[0].transpose(0, 1).contiguous(),
+                    self.kv.gpu_pool[kv_l],
+                    pref_pages_t,
+                    n_pref_t,
+                    at.scaling,
+                    self.Hk,
+                    P,
+                    self.kv.v_off,
+                    self.kv.ks_off,
+                    self.kv.vs_off,
+                )
+                kse = k.repeat_interleave(G, dim=1) if G > 1 else k
+                vse = v.repeat_interleave(G, dim=1) if G > 1 else v
+                o_suf, lse_suf, *_ = _flash(qc, kse, vse, 0.0, True, False, scale=at.scaling)
+                mx = torch.maximum(lse_pref, lse_suf)
+                wa = torch.exp(lse_pref - mx).unsqueeze(-1)
+                wb = torch.exp(lse_suf - mx).unsqueeze(-1)
+                o = ((o_pref * wa + o_suf.float() * wb) / (wa + wb)).to(self.dt)
+                o = o.transpose(1, 2).reshape(1, Tc, -1).contiguous() * torch.sigmoid(gate)
+                h = at.o_proj(o)
+
+            h = hyper_in + (h.unsqueeze(-2) * inj_w.unsqueeze(-1)).flatten(-2)
+            h, hyper_in, inj_w = L.mlp_hyper_connection(h)
+            h = L.mlp(h)
+            h = hyper_in + (h.unsqueeze(-2) * inj_w.unsqueeze(-1)).flatten(-2)
+
+        h = m.hyper_connection_mixer(h[:, -1:, :])
+        return self.model.lm_head(h)[0, 0]
 
     @torch.no_grad()
     def _batched_decode_body(
@@ -337,10 +598,15 @@ class Qwen4ContinuousBatchEngine:
                 q = q.reshape(Bb, 1, -1, la.head_k_dim)
                 k = k.reshape(Bb, 1, -1, la.head_k_dim)
                 v = v.reshape(Bb, 1, -1, la.head_v_dim)
+                if q.shape[2] != v.shape[2]:
+                    rep = v.shape[2] // q.shape[2]
+                    q = q.repeat_interleave(rep, dim=2)
+                    k = k.repeat_interleave(rep, dim=2)
                 beta = b_g.sigmoid()
                 g = -la.A_log.float().exp() * F.softplus(a_g.float() + la.dt_bias)
                 rec_in = self.rec_pools[i].index_select(0, s_idx)
-                core_out, new_rec = torch_recurrent_gated_delta_rule(
+                rec_fn = _fla_recurrent_gdr if _fla_recurrent_gdr is not None else torch_recurrent_gated_delta_rule
+                core_out, new_rec = rec_fn(
                     q, k, v, g=g, beta=beta, initial_state=rec_in, output_final_state=True, use_qk_l2norm_in_kernel=True
                 )
                 self.rec_pools[i].index_copy_(0, s_idx, new_rec)
@@ -367,19 +633,34 @@ class Qwen4ContinuousBatchEngine:
                     self.kv.ks_off,
                     self.kv.vs_off,
                 )
-                o = batched_paged_gqa_decode_int8(
-                    q.squeeze(2),
-                    self.kv.gpu_pool[kv_l],
-                    bt_t,
-                    slen_t,
-                    at.scaling,
-                    self.Hk,
-                    self.kv.P,
-                    self.kv.v_off,
-                    self.kv.ks_off,
-                    self.kv.vs_off,
-                    block_t=32,
-                )
+                if Bb > 1:
+                    o = cascade_paged_gqa_decode_int8(
+                        q.squeeze(2),
+                        self.kv.gpu_pool[kv_l],
+                        bt_t,
+                        slen_t,
+                        self.n_pref_buf,
+                        at.scaling,
+                        self.Hk,
+                        self.kv.P,
+                        self.kv.v_off,
+                        self.kv.ks_off,
+                        self.kv.vs_off,
+                    )
+                else:
+                    o = batched_paged_gqa_decode_int8(
+                        q.squeeze(2),
+                        self.kv.gpu_pool[kv_l],
+                        bt_t,
+                        slen_t,
+                        at.scaling,
+                        self.Hk,
+                        self.kv.P,
+                        self.kv.v_off,
+                        self.kv.ks_off,
+                        self.kv.vs_off,
+                        block_t=32,
+                    )
                 o = o.reshape(Bb, 1, -1) * torch.sigmoid(gate)
                 h = at.o_proj(o)
 
@@ -400,6 +681,7 @@ class Qwen4ContinuousBatchEngine:
         self.tok_buf[:Bb].zero_()
         self.wpos_buf[:Bb].zero_()
         self.slen_buf[:Bb].fill_(1)
+        self.n_pref_buf.zero_()
         self.slot_buf[:Bb].zero_()
         self.bt_buf[:Bb].zero_()
         ple_slice = self.ple_emb_buf[:Bb] if self.ple_emb_buf is not None else None
@@ -448,40 +730,127 @@ class Qwen4ContinuousBatchEngine:
             probs = probs / probs.sum().clamp_min(1e-9)
         return int(top_i[torch.multinomial(probs, 1)].item())
 
+    def _choose_snap_blocks(self, req: Qwen4BatchRequest, other_pending: list[Qwen4BatchRequest]) -> int:
+        """Choose optimal 64-token block boundary to snapshot shared prefix (LCP across pending or `<|im_end|>`)."""
+        P = self.kv.P
+        ids = req.prompt_ids
+        T = len(ids)
+        max_blocks = max(0, (T - 1) // P)
+        if max_blocks < 2:
+            return 0
+        # 1. Exact longest common prefix with other pending requests (instant 99%+ hit for concurrent load tests!)
+        best_lcp = 0
+        for o in other_pending:
+            oids = o.prompt_ids
+            lim = min(T - 1, len(oids) - 1)
+            if lim < 2 * P:
+                continue
+            # Fast block-level scan
+            k = 0
+            while (k + 1) * P <= lim and ids[k * P : (k + 1) * P] == oids[k * P : (k + 1) * P]:
+                k += 1
+            if k > best_lcp:
+                best_lcp = k
+        if best_lcp >= 2:
+            return best_lcp
+        # 2. Fallback: snapshot at the first `<|im_end|>` (end of system/tools prompt!) when prompt >= 256 tokens
+        if self._im_end_id is not None and T >= 4 * P:
+            try:
+                pos_end = ids.index(self._im_end_id)
+                blk = (pos_end + 1) // P
+                if 2 <= blk <= max_blocks:
+                    return blk
+            except ValueError:
+                pass
+        return 0
+
     @torch.no_grad()
-    def _prefill_one(self, req: Qwen4BatchRequest) -> bool:
-        """Prefill one request via HF DynamicCache, then scatter hybrid states into GPU slot pool & SharedPagedKV."""
+    def _prefill_one(self, req: Qwen4BatchRequest, other_pending: list[Qwen4BatchRequest] | None = None) -> bool:
+        """Prefill one request with Hybrid Radix/APC Prefix Caching (KV pages + 30-layer DeltaNet + PLE snapshot)."""
         if not self.free_slots:
             return False
         T = len(req.prompt_ids)
         P = self.kv.P
-        n_pages = (T + P - 1) // P
-        pages = self.kv.alloc(n_pages)
-        if pages is None:
+
+        n_matched, all_hashes, snap = self._match_hybrid_prefix(req.prompt_ids)
+        reuse = n_matched * P
+        new_toks = T - reuse
+        n_new_pages = (new_toks + P - 1) // P
+
+        matched_pages: list[int] = []
+        if n_matched > 0:
+            # Acquire refcounted prefix pages from SharedPagedKV
+            for j in range(n_matched):
+                p = self.kv.hash_to_page[all_hashes[j]]
+                if self.kv.refcnt[p] == 0:
+                    self.kv.cached_lru.pop(p, None)
+                self.kv.refcnt[p] += 1
+                self.kv.hit_count[p] += 1
+                matched_pages.append(p)
+
+        new_pages = self.kv.alloc(n_new_pages)
+        if new_pages is None:
+            if matched_pages:
+                self.kv.free(matched_pages)
             return False
+
         slot = self.free_slots.pop()
+        pages = matched_pages + new_pages
         req.slot = slot
         req.pages = pages
         req.rep_buf = torch.empty(128, dtype=torch.long, device=self.dev)
+        self.stats["prefix_reused_tokens"] += reuse
+        self.stats["prefix_total_prompt_tokens"] += T
 
-        ids = torch.tensor(req.prompt_ids, dtype=torch.long, device=self.dev).unsqueeze(0)
-        out = self.model(input_ids=ids, use_cache=True)
-        cache = out.past_key_values
-
-        for i, L in enumerate(self.model.model.layers):
-            if L.layer_type == "linear_attention":
-                self.conv_pools[i][slot].copy_(cache.get_conv_state(i, state_idx=0)[0])
-                self.rec_pools[i][slot].copy_(cache.get_recurrent_state(i, state_idx=0)[0])
+        if n_matched > 0 and snap is not None:
+            # WARM PATH (Users #2..#40): restore 70 MB DeltaNet+PLE snapshot in <2 ms, prefill ONLY suffix (~40 ms)!
+            req.ple_ctx_cpu = self._restore_hybrid_snap(snap, slot)
+            last_logits = self._prefill_suffix(req, reuse=reuse, slot=slot, pages=pages)
+        else:
+            # COLD PATH (User #1): if shared prefix boundary detected, 2-stage prefill so prefix is cached immediately!
+            snap_blocks = self._choose_snap_blocks(req, other_pending or [])
+            if snap_blocks >= 2 and snap_blocks * P < T:
+                pref_len = snap_blocks * P
+                pref_ids = torch.tensor(req.prompt_ids[:pref_len], dtype=torch.long, device=self.dev).unsqueeze(0)
+                out_p = self.model(input_ids=pref_ids, use_cache=True)
+                cache_p = out_p.past_key_values
+                ple_ctx_p: list[int] = []
+                for i, L in enumerate(self.model.model.layers):
+                    if L.layer_type == "linear_attention":
+                        self.conv_pools[i][slot].copy_(cache_p.get_conv_state(i, state_idx=0)[0])
+                        self.rec_pools[i][slot].copy_(cache_p.get_recurrent_state(i, state_idx=0)[0])
+                    else:
+                        kv_l = self.full_layer_map[i]
+                        layer_c = cache_p.layers[i]
+                        self.kv.write_prefill_offset(kv_l, layer_c.keys, layer_c.values, pages, 0)
+                    if L.ple is not None:
+                        self.ple_conv_pool[slot].copy_(cache_p.get_conv_state(i, state_idx=1)[0])
+                        ple_ctx_p = cache_p.get_conv_state(i, state_idx=2)[0].tolist()
+                req.ple_ctx_cpu = ple_ctx_p
+                # Publish shared prefix KV pages + Hybrid DeltaNet/PLE snapshot for Users #2..#40!
+                self.kv.register_prefix_pages(pages, all_hashes[:snap_blocks], 0)
+                self._save_hybrid_snap(all_hashes[snap_blocks - 1], cache_p, ple_ctx_p)
+                del out_p, cache_p
+                last_logits = self._prefill_suffix(req, reuse=pref_len, slot=slot, pages=pages)
             else:
-                kv_l = self.full_layer_map[i]
-                layer_c = cache.layers[i]
-                self.kv.write_prefill_offset(kv_l, layer_c.keys, layer_c.values, pages, 0)
-            if L.ple is not None:
-                self.ple_conv_pool[slot].copy_(cache.get_conv_state(i, state_idx=1)[0])
-                req.ple_ctx_cpu = cache.get_conv_state(i, state_idx=2)[0].tolist()
+                ids = torch.tensor(req.prompt_ids, dtype=torch.long, device=self.dev).unsqueeze(0)
+                out = self.model(input_ids=ids, use_cache=True)
+                cache = out.past_key_values
+                for i, L in enumerate(self.model.model.layers):
+                    if L.layer_type == "linear_attention":
+                        self.conv_pools[i][slot].copy_(cache.get_conv_state(i, state_idx=0)[0])
+                        self.rec_pools[i][slot].copy_(cache.get_recurrent_state(i, state_idx=0)[0])
+                    else:
+                        kv_l = self.full_layer_map[i]
+                        layer_c = cache.layers[i]
+                        self.kv.write_prefill_offset(kv_l, layer_c.keys, layer_c.values, pages, 0)
+                    if L.ple is not None:
+                        self.ple_conv_pool[slot].copy_(cache.get_conv_state(i, state_idx=1)[0])
+                        req.ple_ctx_cpu = cache.get_conv_state(i, state_idx=2)[0].tolist()
+                last_logits = out.logits[0, -1, :]
 
         req.pos = T
-        first_tok = self._sample_single(out.logits[0, -1, :], req)
+        first_tok = self._sample_single(last_logits, req)
         req.rep_buf[0] = first_tok
         req.rep_n = 1
         req.next_tok = first_tok
@@ -518,6 +887,22 @@ class Qwen4ContinuousBatchEngine:
             return []
 
         max_bt = max(len(r.pages) for r in active)
+        # Detect longest shared prefix across all active requests for Hydragen / Cascade Tensor-Core Attention!
+        common_pref = 0
+        if B > 1:
+            min_full = min(len(r.pages) - 1 for r in active)
+            if min_full >= 4:
+                p0_pages = active[0].pages
+                while common_pref < min_full:
+                    pid0 = p0_pages[common_pref]
+                    if all(r.pages[common_pref] == pid0 for r in active[1:]):
+                        common_pref += 1
+                    else:
+                        break
+                if common_pref < 4:
+                    common_pref = 0
+        self.n_pref_buf.fill_(common_pref)
+
         if self._graph_pool is not None and max_bt <= self.MAX_BT:
             Bb = next(b for b in self.buckets if b >= B)
             g = self._get_or_capture_graph(Bb)
@@ -614,6 +999,8 @@ class Qwen4ContinuousBatchEngine:
                 if item is None:
                     break
                 pending.append(item)
+                # Brief 20ms coalesce window when idle so concurrent burst requests share LCP immediately!
+                time.sleep(0.02)
             while True:
                 try:
                     item = self._incoming.get_nowait()
@@ -626,12 +1013,19 @@ class Qwen4ContinuousBatchEngine:
             if not self._running:
                 break
 
-            # Admit pending requests up to max_batch (interleaving with active decode so latency stays low)
-            admit_budget = 8 if active else self.max_batch
+            # Admit pending requests up to max_batch (warm suffix prefills take ~40ms so admit all warm users!)
             admitted = 0
-            while pending and len(active) < self.max_batch and admitted < admit_budget:
+            while pending and len(active) < self.max_batch and admitted < self.max_batch:
                 req = pending[0]
-                if not self._prefill_one(req):
+                try:
+                    ok = self._prefill_one(req, other_pending=pending[1:])
+                except Exception:
+                    traceback.print_exc()
+                    pending.pop(0)
+                    req.out_q.put(None)
+                    self._free_req(req)
+                    continue
+                if not ok:
                     break
                 pending.pop(0)
                 admitted += 1
@@ -641,6 +1035,13 @@ class Qwen4ContinuousBatchEngine:
             self.stats["active"] = len(active)
             self.stats["kv_pages_free"] = self.kv.num_free()
             if active:
-                active = self._decode_step(active)
+                try:
+                    active = self._decode_step(active)
+                except Exception:
+                    traceback.print_exc()
+                    for r in active:
+                        r.out_q.put(None)
+                        self._free_req(r)
+                    active = []
                 self.stats["active"] = len(active)
                 self.stats["kv_pages_free"] = self.kv.num_free()

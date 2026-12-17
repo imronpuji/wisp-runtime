@@ -332,11 +332,11 @@ def _patch_qwen4_fast(model: nn.Module, int8_nonexperts: bool = True):
     orig_attn_fwd = Qwen4MoeTextAttention.forward
 
     def _fast_attn_forward(self, hidden_states, position_embeddings, attention_mask=None, cache=None, **kwargs):
-        # Use fast SDPA when sequence fits within indexer_budget (all tokens selected anyway!)
+        # Use fast FlashAttention SDPA for fresh prefill (past_len == 0) or when within indexer_budget
         past_len = cache.get_seq_length(self.layer_idx) if cache is not None else 0
         seq_len = hidden_states.shape[1]
         budget = getattr(self.config, "indexer_budget", 2048)
-        if past_len + seq_len <= budget:
+        if past_len == 0 or past_len + seq_len <= budget:
             input_shape = hidden_states.shape[:-1]
             hidden_shape = (*input_shape, -1, self.head_dim)
             query_states, gate = torch.chunk(

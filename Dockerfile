@@ -21,6 +21,7 @@ COPY scripts ./scripts
 RUN pip install --no-cache-dir --upgrade pip \
     && pip install --no-cache-dir "transformers>=5.27.1" "huggingface_hub>=0.27" hf_transfer \
        safetensors fastapi uvicorn xgrammar gradio \
+    && pip install --no-cache-dir --no-deps fla-core \
     && pip install --no-cache-dir --no-deps -e .
 
 EXPOSE 8001
