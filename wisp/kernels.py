@@ -749,6 +749,131 @@ def _kv_append_int8_kernel(
     tl.store(kmax_ptr + mm_off, tl.maximum(old_max, k))
 
 
+@triton.jit
+def _qknorm_rope_kv_int8_kernel(
+    qkv_ptr,
+    qnw_ptr,
+    knw_ptr,
+    cos_ptr,
+    sin_ptr,
+    q_out_ptr,
+    pool_ptr,
+    kmin_ptr,
+    kmax_ptr,
+    ctl_ptr,
+    eps,
+    HQ: tl.constexpr,
+    HK: tl.constexpr,
+    D: tl.constexpr,
+    HALF: tl.constexpr,
+    PAGE_SIZE: tl.constexpr,
+    MAX_PAGES: tl.constexpr,
+    V_OFF: tl.constexpr,
+    KS_OFF: tl.constexpr,
+    VS_OFF: tl.constexpr,
+):
+    """Fused QK-RMSNorm + RoPE + INT8 KV-Append + Quest bounds update in 1 kernel (FlashInfer/2026 style)."""
+    pid = tl.program_id(0)
+    d = tl.arange(0, D)
+    partner = (d + HALF) % D
+    sign = tl.where(d < HALF, -1.0, 1.0)
+    c = tl.load(cos_ptr + d).to(tl.float32)
+    s = tl.load(sin_ptr + d).to(tl.float32)
+
+    if pid < HQ:
+        q = tl.load(qkv_ptr + pid * D + d).to(tl.float32)
+        qw = tl.load(qnw_ptr + d).to(tl.float32)
+        rrms = 1.0 / tl.sqrt(tl.sum(q * q, axis=0) / D + eps)
+        qn = q * rrms * qw
+        qp = tl.load(qkv_ptr + pid * D + partner).to(tl.float32) * rrms * tl.load(qnw_ptr + partner).to(tl.float32)
+        qo = qn * c + qp * sign * s
+        tl.store(q_out_ptr + pid * D + d, qo)
+    else:
+        hk = pid - HQ
+        k_off = (HQ + hk) * D
+        v_off_in = (HQ + HK + hk) * D
+        k = tl.load(qkv_ptr + k_off + d).to(tl.float32)
+        kw = tl.load(knw_ptr + d).to(tl.float32)
+        rrms = 1.0 / tl.sqrt(tl.sum(k * k, axis=0) / D + eps)
+        kn = k * rrms * kw
+        kp = tl.load(qkv_ptr + k_off + partner).to(tl.float32) * rrms * tl.load(knw_ptr + partner).to(tl.float32)
+        kr = kn * c + kp * sign * s
+        v = tl.load(qkv_ptr + v_off_in + d).to(tl.float32)
+
+        ks16 = (tl.maximum(tl.max(tl.abs(kr), axis=0), 1e-5) / 127.0).to(tl.float16)
+        vs16 = (tl.maximum(tl.max(tl.abs(v), axis=0), 1e-5) / 127.0).to(tl.float16)
+        kq = kr / ks16.to(tl.float32)
+        kq = tl.where(kq >= 0.0, tl.floor(kq + 0.5), tl.ceil(kq - 0.5))
+        kq = tl.maximum(tl.minimum(kq, 127.0), -127.0).to(tl.int8)
+        vq = v / vs16.to(tl.float32)
+        vq = tl.where(vq >= 0.0, tl.floor(vq + 0.5), tl.ceil(vq - 0.5))
+        vq = tl.maximum(tl.minimum(vq, 127.0), -127.0).to(tl.int8)
+
+        page_id = tl.load(ctl_ptr + 2).to(tl.int64)
+        in_p = tl.load(ctl_ptr + 3).to(tl.int64)
+        hk64 = hk.to(tl.int64)
+        tl.store(pool_ptr.to(tl.pointer_type(tl.int8)) + (hk64 * PAGE_SIZE + in_p) * D + d, kq)
+        tl.store((pool_ptr + V_OFF).to(tl.pointer_type(tl.int8)) + (hk64 * PAGE_SIZE + in_p) * D + d, vq)
+        tl.store((pool_ptr + KS_OFF).to(tl.pointer_type(tl.float16)) + hk64 * PAGE_SIZE + in_p, ks16)
+        tl.store((pool_ptr + VS_OFF).to(tl.pointer_type(tl.float16)) + hk64 * PAGE_SIZE + in_p, vs16)
+
+        mm_off = (hk64 * MAX_PAGES + page_id) * D + d
+        tl.store(kmin_ptr + mm_off, tl.minimum(tl.load(kmin_ptr + mm_off).to(tl.float32), kr))
+        tl.store(kmax_ptr + mm_off, tl.maximum(tl.load(kmax_ptr + mm_off).to(tl.float32), kr))
+
+
+def fused_qknorm_rope_kv_int8(
+    qkv, q_norm_w, k_norm_w, cos, sin, pool_l, kmin_l, kmax_l, ctl, hq, hk, d, page_size, v_off, ks_off, vs_off, eps=1e-6
+):
+    """Fused QK-RMSNorm + RoPE + INT8 KV-Append directly from flat `qkv` [(Hq+2*Hk)*D] -> q_out [1, Hq, 1, D]."""
+    q_out = torch.empty((1, hq, 1, d), dtype=qkv.dtype, device=qkv.device)
+    _qknorm_rope_kv_int8_kernel[(hq + hk,)](
+        qkv.reshape(-1).contiguous(),
+        q_norm_w,
+        k_norm_w,
+        cos.reshape(-1).contiguous(),
+        sin.reshape(-1).contiguous(),
+        q_out,
+        pool_l,
+        kmin_l,
+        kmax_l,
+        ctl,
+        float(eps),
+        HQ=hq,
+        HK=hk,
+        D=d,
+        HALF=d // 2,
+        PAGE_SIZE=page_size,
+        MAX_PAGES=kmin_l.shape[1],
+        V_OFF=v_off,
+        KS_OFF=ks_off,
+        VS_OFF=vs_off,
+        num_warps=2,
+    )
+    return q_out
+
+
+@triton.jit
+def _fused_add_rmsnorm_kernel(h_ptr, d_ptr, w_ptr, hout_ptr, xn_ptr, eps, H: tl.constexpr):
+    cols = tl.arange(0, H)
+    h = tl.load(h_ptr + cols).to(tl.float32) + tl.load(d_ptr + cols).to(tl.float32)
+    tl.store(hout_ptr + cols, h)
+    rrms = 1.0 / tl.sqrt(tl.sum(h * h, axis=0) / H + eps)
+    w = tl.load(w_ptr + cols).to(tl.float32)
+    tl.store(xn_ptr + cols, h * rrms * w)
+
+
+def fused_add_rmsnorm(h, delta, weight, eps=1e-6):
+    """Fused residual add + RMSNorm for 1-token [1, 1, H] -> (h_out, xn_out) in 1 launch."""
+    H = h.shape[-1]
+    h_out = torch.empty_like(h)
+    xn_out = torch.empty_like(h)
+    _fused_add_rmsnorm_kernel[(1,)](
+        h.reshape(-1), delta.reshape(-1), weight, h_out.reshape(-1), xn_out.reshape(-1), float(eps), H=H, num_warps=4
+    )
+    return h_out, xn_out
+
+
 def kv_append_int8(k_new, v_new, pool_l, kmin_l, kmax_l, ctl, page_size, v_off, ks_off, vs_off):
     """Append 1 token (k_new, v_new: [1,Hk,1,D]) into flat tail slot 0 of `pool_l` and update kmin/kmax."""
     Hk, D = k_new.shape[1], k_new.shape[3]
@@ -1440,9 +1565,57 @@ def _int8_gemv_kernel(
     tl.store(out_ptr + rows, acc * sc, mask=rmask)
 
 
+@triton.jit
+def _int8_gemv_i32_kernel(
+    x_ptr,
+    w_ptr,
+    s_ptr,
+    out_ptr,
+    N,
+    K: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K4: tl.constexpr,
+):
+    """Vectorized 4x-INT8 (uint32) GEMV kernel (1.6-1.75x faster than byte loads on A100)."""
+    pid = tl.program_id(0)
+    rows = pid * BLOCK_N + tl.arange(0, BLOCK_N)
+    rmask = rows < N
+    rows64 = rows.to(tl.int64)
+    w_u32 = w_ptr.to(tl.pointer_type(tl.uint32))
+    K4: tl.constexpr = K // 4
+    c = tl.arange(0, BLOCK_K4).to(tl.int64)
+    acc = tl.zeros([BLOCK_N], dtype=tl.float32)
+    for k0 in range(0, K4, BLOCK_K4):
+        xb = x_ptr + (k0 + c) * 4
+        x0 = tl.load(xb + 0).to(tl.float32)
+        x1 = tl.load(xb + 1).to(tl.float32)
+        x2 = tl.load(xb + 2).to(tl.float32)
+        x3 = tl.load(xb + 3).to(tl.float32)
+        wi = tl.load(w_u32 + rows64[:, None] * K4 + k0 + c[None, :], mask=rmask[:, None], other=0).to(tl.int32)
+        b0 = ((wi << 24) >> 24).to(tl.float32)
+        b1 = ((wi << 16) >> 24).to(tl.float32)
+        b2 = ((wi << 8) >> 24).to(tl.float32)
+        b3 = (wi >> 24).to(tl.float32)
+        acc += tl.sum(b0 * x0[None, :] + b1 * x1[None, :] + b2 * x2[None, :] + b3 * x3[None, :], axis=1)
+    sc = tl.load(s_ptr + rows, mask=rmask, other=0.0).to(tl.float32)
+    tl.store(out_ptr + rows, acc * sc, mask=rmask)
+
+
 def int8_gemv(x, w_q, scale, block_n=16, block_k=None, num_warps=None):
     """x: [K] bf16/fp16/fp32; w_q: [N, K] int8; scale: [N] fp16 -> [N] in x.dtype."""
     N, K = w_q.shape
+    out = torch.empty((N,), dtype=x.dtype, device=x.device)
+    if x.is_cuda and K % 1024 == 0 and block_k is None:
+        if N >= 65536:
+            bn, bk4, nw = 32, 128, 4
+        elif K >= 4096:
+            bn, bk4, nw = 16, 128, 2
+        else:
+            bn, bk4, nw = 8, 256, 2
+        _int8_gemv_i32_kernel[(triton.cdiv(N, bn),)](
+            x.contiguous(), w_q, scale, out, N, K=K, BLOCK_N=bn, BLOCK_K4=bk4, num_warps=nw
+        )
+        return out
     if block_k is None:
         if (K >= 4096 or N >= 65536) and K % 512 == 0:
             block_k = 512
@@ -1451,7 +1624,6 @@ def int8_gemv(x, w_q, scale, block_n=16, block_k=None, num_warps=None):
     if num_warps is None:
         num_warps = 8 if (block_k >= 512 and N <= 4096) else 4
     assert K % block_k == 0, f"K={K} must be divisible by {block_k}"
-    out = torch.empty((N,), dtype=x.dtype, device=x.device)
     _int8_gemv_kernel[(triton.cdiv(N, block_n),)](
         x.contiguous(), w_q, scale, out, N, K=K, BLOCK_N=block_n, BLOCK_K=block_k, num_warps=num_warps
     )

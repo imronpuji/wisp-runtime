@@ -17,6 +17,8 @@ import torch
 import torch.nn.functional as F
 
 from .kernels import (
+    fused_add_rmsnorm,
+    fused_qknorm_rope_kv_int8,
     kv_append_int4,
     kv_append_int8,
     paged_gqa_decode_int4,
@@ -1156,45 +1158,32 @@ class SparsePagedDecoder:
         sub_r = self.sub_ratio if self.sub_ratio > 0.0 else 0.65
         h = self.model.model.embed_tokens(self.ctl[0:1].view(1, 1))
         cos, sin = self._rotary(self.ctl[1:2].view(1, 1))
+        eps = getattr(self.layers[0].input_layernorm, "variance_epsilon", 1e-6)
+        xn = self.layers[0].input_layernorm(h)
         for i, L in enumerate(self.layers):
             at, blk = L.self_attn, L.mlp
-            xn = L.input_layernorm(h)
-            if hasattr(at, "qkv_proj"):
-                qkv = at.qkv_proj(xn)
-                q_raw, k_raw, v_raw = qkv.split((Hq * D, Hk * D, Hk * D), dim=-1)
-                q = at.q_norm(q_raw.view(1, 1, Hq, D)).transpose(1, 2)
-                kk = at.k_norm(k_raw.view(1, 1, Hk, D)).transpose(1, 2)
-                v = v_raw.view(1, 1, Hk, D).transpose(1, 2).contiguous()
-            else:
-                q = at.q_norm(at.q_proj(xn).view(1, 1, Hq, D)).transpose(1, 2)
-                kk = at.k_norm(at.k_proj(xn).view(1, 1, Hk, D)).transpose(1, 2)
-                v = at.v_proj(xn).view(1, 1, Hk, D).transpose(1, 2).contiguous()
             scale = getattr(at, "scaling", D**-0.5)
-            if kv.kv_bits == 4:
-                q_in, k_in = rope_bdr_decode(q, kk, cos, sin, kv.H_rot)
-                v_in = v if kv.vo_folded else apply_bdr(v, kv.H_rot)
-                kv_append_int4(
-                    k_in, v_in, kv.gpu_pool[i], kv.k_min[i], kv.k_max[i], self.ctl, kv.P, kv.v_off, kv.ks_off, kv.vs_off
-                )
-                o = paged_gqa_decode_int4(
-                    q_in,
+            if kv.kv_bits == 8 and hasattr(at, "qkv_proj") and self.cuda and hasattr(at.q_norm, "weight"):
+                qkv = at.qkv_proj(xn)
+                q_eps = getattr(at.q_norm, "variance_epsilon", 1e-6)
+                q = fused_qknorm_rope_kv_int8(
+                    qkv,
+                    at.q_norm.weight,
+                    at.k_norm.weight,
+                    cos,
+                    sin,
                     kv.gpu_pool[i],
-                    kv.active_slots[i],
-                    kv.active_n[i : i + 1],
-                    self.ctl[3:4],
-                    scale,
+                    kv.k_min[i],
+                    kv.k_max[i],
+                    self.ctl,
+                    Hq,
                     Hk,
+                    D,
                     kv.P,
                     kv.v_off,
                     kv.ks_off,
                     kv.vs_off,
-                )
-                if not kv.vo_folded:
-                    o = apply_bdr(o, kv.H_rot)
-            else:
-                q, kk = rope_decode(q, kk, cos, sin)
-                kv_append_int8(
-                    kk, v, kv.gpu_pool[i], kv.k_min[i], kv.k_max[i], self.ctl, kv.P, kv.v_off, kv.ks_off, kv.vs_off
+                    eps=q_eps,
                 )
                 o = paged_gqa_decode_int8(
                     q,
@@ -1209,8 +1198,62 @@ class SparsePagedDecoder:
                     kv.ks_off,
                     kv.vs_off,
                 )
-            hm = h + at.o_proj(o.reshape(1, 1, Hq * D))
-            xn2 = L.post_attention_layernorm(hm)
+            else:
+                if hasattr(at, "qkv_proj"):
+                    qkv = at.qkv_proj(xn)
+                    q_raw, k_raw, v_raw = qkv.split((Hq * D, Hk * D, Hk * D), dim=-1)
+                    q = at.q_norm(q_raw.view(1, 1, Hq, D)).transpose(1, 2)
+                    kk = at.k_norm(k_raw.view(1, 1, Hk, D)).transpose(1, 2)
+                    v = v_raw.view(1, 1, Hk, D).transpose(1, 2).contiguous()
+                else:
+                    q = at.q_norm(at.q_proj(xn).view(1, 1, Hq, D)).transpose(1, 2)
+                    kk = at.k_norm(at.k_proj(xn).view(1, 1, Hk, D)).transpose(1, 2)
+                    v = at.v_proj(xn).view(1, 1, Hk, D).transpose(1, 2).contiguous()
+                if kv.kv_bits == 4:
+                    q_in, k_in = rope_bdr_decode(q, kk, cos, sin, kv.H_rot)
+                    v_in = v if kv.vo_folded else apply_bdr(v, kv.H_rot)
+                    kv_append_int4(
+                        k_in, v_in, kv.gpu_pool[i], kv.k_min[i], kv.k_max[i], self.ctl, kv.P, kv.v_off, kv.ks_off, kv.vs_off
+                    )
+                    o = paged_gqa_decode_int4(
+                        q_in,
+                        kv.gpu_pool[i],
+                        kv.active_slots[i],
+                        kv.active_n[i : i + 1],
+                        self.ctl[3:4],
+                        scale,
+                        Hk,
+                        kv.P,
+                        kv.v_off,
+                        kv.ks_off,
+                        kv.vs_off,
+                    )
+                    if not kv.vo_folded:
+                        o = apply_bdr(o, kv.H_rot)
+                else:
+                    q, kk = rope_decode(q, kk, cos, sin)
+                    kv_append_int8(
+                        kk, v, kv.gpu_pool[i], kv.k_min[i], kv.k_max[i], self.ctl, kv.P, kv.v_off, kv.ks_off, kv.vs_off
+                    )
+                    o = paged_gqa_decode_int8(
+                        q,
+                        kv.gpu_pool[i],
+                        kv.active_slots[i],
+                        kv.active_n[i : i + 1],
+                        self.ctl[3:4],
+                        scale,
+                        Hk,
+                        kv.P,
+                        kv.v_off,
+                        kv.ks_off,
+                        kv.vs_off,
+                    )
+            o_proj_out = at.o_proj(o.reshape(1, 1, Hq * D))
+            if self.cuda and hasattr(L.post_attention_layernorm, "weight"):
+                hm, xn2 = fused_add_rmsnorm(h, o_proj_out, L.post_attention_layernorm.weight, eps=eps)
+            else:
+                hm = h + o_proj_out
+                xn2 = L.post_attention_layernorm(hm)
             r_logits = F.linear(xn2.view(1, H), blk.gate.weight)
             gpu_cam_route(
                 r_logits,
@@ -1223,7 +1266,13 @@ class SparsePagedDecoder:
                 miss_skip=self.miss_skip_thresh,
             )
             self.xn.copy_(xn2)
-            h = hm + self._moe(i)
+            moe_out = self._moe(i)
+            if i + 1 < self.L and self.cuda and hasattr(self.layers[i + 1].input_layernorm, "weight"):
+                h, xn = fused_add_rmsnorm(hm, moe_out, self.layers[i + 1].input_layernorm.weight, eps=eps)
+            else:
+                h = hm + moe_out
+                if i + 1 < self.L:
+                    xn = self.layers[i + 1].input_layernorm(h)
         self.logits.copy_(self.model.lm_head(self.model.model.norm(h)).view(1, -1))
 
     @torch.no_grad()

@@ -57,10 +57,10 @@ XML_FUNC_RE = re.compile(r"<function=([^\s>]+)>(.*?)</function>", re.DOTALL)
 XML_PARAM_RE = re.compile(r"<parameter=([^\s>]+)>(.*?)</parameter>", re.DOTALL)
 
 
-def sample(logits, temp, top_p=0.8, top_k=20, rep_penalty=1.05, recent_ids=None):
-    logits_f = logits.float().clone()
-    if rep_penalty > 1.0 and recent_ids:
-        seen = torch.tensor(list(set(recent_ids[-128:])), dtype=torch.long, device=logits_f.device)
+def sample(logits, temp, top_p=0.8, top_k=20, rep_penalty=1.05, rep_buf=None, rep_len=0):
+    logits_f = logits.float()
+    if rep_penalty > 1.0 and rep_buf is not None and rep_len > 0:
+        seen = rep_buf[:rep_len]
         scores = logits_f.index_select(-1, seen)
         scores = torch.where(scores > 0, scores / rep_penalty, scores * rep_penalty)
         logits_f.index_copy_(-1, seen, scores)
@@ -449,15 +449,25 @@ async def chat_completions(request: Request):
                     print(f"[openai] START ({tag}) prompt={len(ids)} new={len(ids)-reuse} reused={reuse}", flush=True)
                     logits = dec.prefill(torch.tensor(ids[reuse:], dtype=torch.long), start=reuse, chunk=2048)
                     out_ids = []
-                    nxt = sample(logits, temp, top_p=top_p, top_k=top_k, rep_penalty=rep_penalty, recent_ids=out_ids)
+                    rep_buf = torch.empty(128, dtype=torch.long, device=logits.device)
+                    rep_n = 0
+                    nxt = sample(logits, temp, top_p=top_p, top_k=top_k, rep_penalty=rep_penalty)
                     for step in range(max_new):
                         tid = nxt.item()
                         if tid in stop:
                             break
                         out_ids.append(tid)
+                        rep_buf[rep_n % 128] = nxt.reshape(())
+                        rep_n += 1
                         if step < max_new - 1:
                             nxt = sample(
-                                dec.next(nxt), temp, top_p=top_p, top_k=top_k, rep_penalty=rep_penalty, recent_ids=out_ids
+                                dec.next(nxt),
+                                temp,
+                                top_p=top_p,
+                                top_k=top_k,
+                                rep_penalty=rep_penalty,
+                                rep_buf=rep_buf,
+                                rep_len=min(rep_n, 128),
                             )
                     torch.cuda.synchronize()
                 if not is_aux:
@@ -525,6 +535,8 @@ async def chat_completions(request: Request):
                             }
                         )
                         out_ids = []
+                        rep_buf = torch.empty(128, dtype=torch.long, device=logits.device)
+                        rep_n = 0
                         emitted_idx = 0
                         pending_txt = ""
                         shown = ""
@@ -555,6 +567,8 @@ async def chat_completions(request: Request):
                                     break
                             else:
                                 out_ids.append(tid)
+                                rep_buf[rep_n % 128] = nxt.reshape(())
+                                rep_n += 1
                                 if len(out_ids) < max_new:
                                     nxt = sample(
                                         dec.next(nxt),
@@ -562,7 +576,8 @@ async def chat_completions(request: Request):
                                         top_p=top_p,
                                         top_k=top_k,
                                         rep_penalty=rep_penalty,
-                                        recent_ids=out_ids,
+                                        rep_buf=rep_buf,
+                                        rep_len=min(rep_n, 128),
                                     )
                             if buffering_tool:
                                 continue
