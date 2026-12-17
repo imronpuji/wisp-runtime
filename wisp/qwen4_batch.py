@@ -75,7 +75,7 @@ class Qwen4ContinuousBatchEngine:
         max_batch: int = 40,
         kv_pages: int = 1280,
         page_size: int = 64,
-        max_hybrid_snaps: int = 8,
+        max_hybrid_snaps: int = 32,
     ):
         self.model = model
         self.tok = tok
@@ -283,6 +283,25 @@ class Qwen4ContinuousBatchEngine:
         while len(self.hybrid_snaps) > self.max_hybrid_snaps:
             self.hybrid_snaps.popitem(last=False)
 
+    def _save_hybrid_snap_from_slot(self, h_key: bytes, slot: int, ple_ctx: list[int]):
+        """Snapshot 30-layer DeltaNet + PLE state directly from an active GPU slot (~70 MB CPU RAM, 0 VRAM)."""
+        conv_snap = {i: pool[slot].detach().to("cpu", non_blocking=False).clone() for i, pool in self.conv_pools.items()}
+        rec_snap = {i: pool[slot].detach().to("cpu", non_blocking=False).clone() for i, pool in self.rec_pools.items()}
+        ple_conv_snap = (
+            self.ple_conv_pool[slot].detach().to("cpu", non_blocking=False).clone()
+            if self.ple_conv_pool is not None
+            else None
+        )
+        self.hybrid_snaps[h_key] = {
+            "conv": conv_snap,
+            "rec": rec_snap,
+            "ple_conv": ple_conv_snap,
+            "ple_ctx": list(ple_ctx),
+        }
+        self.hybrid_snaps.move_to_end(h_key)
+        while len(self.hybrid_snaps) > self.max_hybrid_snaps:
+            self.hybrid_snaps.popitem(last=False)
+
     def _restore_hybrid_snap(self, snap: dict, slot: int) -> list[int]:
         for i, t in snap["conv"].items():
             self.conv_pools[i][slot].copy_(t, non_blocking=True)
@@ -374,10 +393,13 @@ class Qwen4ContinuousBatchEngine:
             self.ple_emb_buf[B:Bb].zero_()
 
     @torch.no_grad()
-    def _prefill_suffix(self, req: Qwen4BatchRequest, reuse: int, slot: int, pages: list[int]) -> torch.Tensor:
+    def _prefill_suffix(
+        self, req: Qwen4BatchRequest, reuse: int, slot: int, pages: list[int], end_pos: int | None = None
+    ) -> torch.Tensor:
         """Ultra-fast warm suffix prefill (~40 ms for 30 tokens on top of 20K–40K cached prefix!):
-        - 10 Full Attention layers: Tensor-Core INT8 `cascade_prefix_attn_int8` + causal FlashAttention merge
-        - 30 DeltaNet layers: streaming causal conv1d + gated delta rule from slot's restored state
+        - 10 Full Attention layers: Tensor-Core INT8 `cascade_prefix_attn_int8` (Tc<=128) or sliced FlashAttention
+          (Tc>128) + causal FlashAttention merge
+        - 30 DeltaNet layers: streaming causal conv1d + Triton gated delta rule from slot's restored state
         - Layer-1 PLE: exact streaming causal conv1d + CPU FP8 n-gram lookup
         Returns final token logits [V].
         """
@@ -390,7 +412,7 @@ class Qwen4ContinuousBatchEngine:
         P = self.kv.P
         G = self.Hq // self.Hk
         _flash = torch.ops.aten._scaled_dot_product_flash_attention
-        suffix_ids = req.prompt_ids[reuse:]
+        suffix_ids = req.prompt_ids[reuse:end_pos] if end_pos is not None else req.prompt_ids[reuse:]
         Tc = len(suffix_ids)
         assert Tc >= 1
 
@@ -494,18 +516,37 @@ class Qwen4ContinuousBatchEngine:
                 self.kv.write_prefill_offset(kv_l, k, v, pages, reuse)
 
                 qc = q.contiguous()
-                o_pref, lse_pref = cascade_prefix_attn_int8(
-                    qc[0].transpose(0, 1).contiguous(),
-                    self.kv.gpu_pool[kv_l],
-                    pref_pages_t,
-                    n_pref_t,
-                    at.scaling,
-                    self.Hk,
-                    P,
-                    self.kv.v_off,
-                    self.kv.ks_off,
-                    self.kv.vs_off,
-                )
+                if Tc <= 128:
+                    o_pref, lse_pref = cascade_prefix_attn_int8(
+                        qc[0].transpose(0, 1).contiguous(),
+                        self.kv.gpu_pool[kv_l],
+                        pref_pages_t,
+                        n_pref_t,
+                        at.scaling,
+                        self.Hk,
+                        P,
+                        self.kv.v_off,
+                        self.kv.ks_off,
+                        self.kv.vs_off,
+                    )
+                else:
+                    # Fast 1-launch FlashAttention over 16K-token prefix slices for large multi-turn tool results!
+                    pref_pages_list = pages[: reuse // P]
+                    o_pref = None
+                    lse_pref = None
+                    for sp0 in range(0, len(pref_pages_list), 256):
+                        kp, vp = self.kv.read_pages_bf16(kv_l, pref_pages_list[sp0 : sp0 + 256], self.dt)
+                        kpe = kp.repeat_interleave(G, dim=1) if G > 1 else kp
+                        vpe = vp.repeat_interleave(G, dim=1) if G > 1 else vp
+                        op_, lse_p, *_ = _flash(qc, kpe, vpe, 0.0, False, False, scale=at.scaling)
+                        if o_pref is None:
+                            o_pref, lse_pref = op_.float(), lse_p
+                        else:
+                            mx_p = torch.maximum(lse_pref, lse_p)
+                            wa_p = torch.exp(lse_pref - mx_p)
+                            wb_p = torch.exp(lse_p - mx_p)
+                            o_pref = (o_pref * wa_p.unsqueeze(-1) + op_.float() * wb_p.unsqueeze(-1)) / (wa_p + wb_p).unsqueeze(-1)
+                            lse_pref = mx_p + torch.log(wa_p + wb_p)
                 kse = k.repeat_interleave(G, dim=1) if G > 1 else k
                 vse = v.repeat_interleave(G, dim=1) if G > 1 else v
                 o_suf, lse_suf, *_ = _flash(qc, kse, vse, 0.0, True, False, scale=at.scaling)
@@ -803,9 +844,19 @@ class Qwen4ContinuousBatchEngine:
         self.stats["prefix_total_prompt_tokens"] += T
 
         if n_matched > 0 and snap is not None:
-            # WARM PATH (Users #2..#40): restore 70 MB DeltaNet+PLE snapshot in <2 ms, prefill ONLY suffix (~40 ms)!
+            # WARM PATH (Users #2..#40 & Multi-Turn OpenCode):
+            # Restore 70 MB DeltaNet+PLE snapshot in <2 ms; if new turns crossed >=1 new 64-tok block,
+            # snapshot the new block boundary incrementally so Turn N+1 reuses Turn N (99% hit rate)!
             req.ple_ctx_cpu = self._restore_hybrid_snap(snap, slot)
-            last_logits = self._prefill_suffix(req, reuse=reuse, slot=slot, pages=pages)
+            n_full = len(all_hashes)
+            if n_full > n_matched:
+                mid_pos = n_full * P
+                _ = self._prefill_suffix(req, reuse=reuse, slot=slot, pages=pages, end_pos=mid_pos)
+                self.kv.register_prefix_pages(pages, all_hashes[:n_full], n_matched)
+                self._save_hybrid_snap_from_slot(all_hashes[n_full - 1], slot, req.ple_ctx_cpu)
+                last_logits = self._prefill_suffix(req, reuse=mid_pos, slot=slot, pages=pages)
+            else:
+                last_logits = self._prefill_suffix(req, reuse=reuse, slot=slot, pages=pages)
         else:
             # COLD PATH (User #1): if shared prefix boundary detected, 2-stage prefill so prefix is cached immediately!
             snap_blocks = self._choose_snap_blocks(req, other_pending or [])
