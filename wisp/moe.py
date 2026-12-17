@@ -104,6 +104,19 @@ class PagedMoEBlock(nn.Module):
         st["layer_calls"] += 1
         out = torch.zeros_like(x)
         comb = torch.zeros(N, E, dtype=x.dtype, device=x.device).scatter_(1, sel, rw) if decode else None
+        # Sort-Once Vectorized Prefill Routing: eliminates E (=128) torch.where() GPU->CPU syncs per layer!
+        if not decode:
+            flat_e = sel.reshape(-1)
+            order = torch.argsort(flat_e)
+            sorted_tok = order // self.top_k
+            sorted_x = x.index_select(0, sorted_tok)
+            sorted_rw = rw.reshape(-1).index_select(0, order).unsqueeze(-1)
+            counts_cpu = torch.bincount(sel_cpu.reshape(-1), minlength=E).tolist()
+            starts_cpu = [0] * E
+            acc_off = 0
+            for e_i, c_i in enumerate(counts_cpu):
+                starts_cpu[e_i] = acc_off
+                acc_off += c_i
 
         # ---- which experts run on the GPU now ------------------------------
         if use_cpu:
@@ -140,9 +153,13 @@ class PagedMoEBlock(nn.Module):
             Ws = cache.weights(slots)
             for kk, W3 in zip(chunk_keys, Ws, strict=True):
                 e = kk - base
-                tok, pos = torch.where(sel == e)
-                y = _mlp(x[tok], W3, self.I, H) * rw[tok, pos].unsqueeze(-1)
-                out.index_add_(0, tok, y)
+                cnt = counts_cpu[e]
+                if cnt == 0:
+                    continue
+                s0 = starts_cpu[e]
+                s1 = s0 + cnt
+                y = _mlp(sorted_x[s0:s1], W3, self.I, H) * sorted_rw[s0:s1]
+                out.index_add_(0, sorted_tok[s0:s1], y)
                 st["gpu_experts"] += 1
 
         used_slots = []

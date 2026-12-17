@@ -2359,3 +2359,57 @@ def cascade_paged_gqa_decode_int8(
         num_warps=4,
     )
     return out
+
+
+def cascade_prefix_attn_int8(
+    q, pool_l, pref_pages_t, n_pref_t, scale, hk, page_size, v_off, ks_off, vs_off, num_splits=32
+):
+    """Tensor-Core INT8 paged prefix attention for warm suffix prefill (Tq <= 128).
+    q: [Tq, Hq, D] -> returns (o_pref [1, Hq, Tq, D] fp32, lse_pref [1, Hq, Tq] fp32).
+    Eliminates full-prefix BF16 dequantization & repeat_interleave(G) (16x less memory traffic!).
+    """
+    Tq, Hq, D = q.shape
+    G = Hq // hk
+    q_c = q.contiguous()
+    if Tq <= 64:
+        b_pad = 16 if Tq <= 16 else (32 if Tq <= 32 else 64)
+        p_acc = torch.empty((Tq, Hq, num_splits, D), dtype=torch.float32, device=q.device)
+        p_m = torch.empty((Tq, Hq, num_splits), dtype=torch.float32, device=q.device)
+        p_l = torch.empty((Tq, Hq, num_splits), dtype=torch.float32, device=q.device)
+        _cascade_shared_prefix_int8_kernel[(hk, num_splits)](
+            q_c,
+            pool_l,
+            pref_pages_t,
+            n_pref_t,
+            p_acc,
+            p_m,
+            p_l,
+            float(scale),
+            Tq,
+            B_PAD=b_pad,
+            HK=hk,
+            G=G,
+            PAGE_SIZE=page_size,
+            D=D,
+            PAGE_BYTES=pool_l.shape[1],
+            V_OFF=v_off,
+            KS_OFF=ks_off,
+            VS_OFF=vs_off,
+            NUM_SPLITS=num_splits,
+            num_warps=4,
+        )
+        m_max = p_m.max(dim=-1).values
+        w = torch.where(p_l > 0.0, torch.exp(p_m - m_max.unsqueeze(-1)), 0.0)
+        l_tot = (w * p_l).sum(dim=-1).clamp_min(1e-9)
+        o_pref = (w.unsqueeze(-1) * p_acc).sum(dim=-2) / l_tot.unsqueeze(-1)
+        lse_pref = m_max + torch.log(l_tot)
+        return o_pref.transpose(0, 1).unsqueeze(0), lse_pref.transpose(0, 1).unsqueeze(0)
+    # Tile in chunks of 64 for 64 < Tq <= 128+
+    outs, lses = [], []
+    for t0 in range(0, Tq, 64):
+        o_i, l_i = cascade_prefix_attn_int8(
+            q_c[t0 : t0 + 64], pool_l, pref_pages_t, n_pref_t, scale, hk, page_size, v_off, ks_off, vs_off, num_splits
+        )
+        outs.append(o_i)
+        lses.append(l_i)
+    return torch.cat(outs, dim=2), torch.cat(lses, dim=2)

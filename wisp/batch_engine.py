@@ -28,6 +28,7 @@ from .kernels import (
     batched_kv_append_int8,
     batched_paged_gqa_decode_int8,
     cascade_paged_gqa_decode_int8,
+    cascade_prefix_attn_int8,
     moe_decode_q4_batched,
 )
 
@@ -409,6 +410,10 @@ class ContinuousBatchEngine:
             h = self.model.model.embed_tokens(ids_t.view(1, Tc))
             pos = torch.arange(s0, s0 + Tc, device=self.dev)[None]
             cos, sin = self.model.model.rotary_emb(self._rot_dummy, pos)
+            use_cascade_pref = s0 > 0 and Tc <= 128
+            if use_cascade_pref:
+                pref_pages_t = torch.tensor(pages[: s0 // P], dtype=torch.int32, device=self.dev)
+                n_pref_t = torch.tensor([len(pref_pages_t)], dtype=torch.int32, device=self.dev)
 
             for i, L in enumerate(self.layers):
                 at, blk = L.self_attn, L.mlp
@@ -432,24 +437,39 @@ class ContinuousBatchEngine:
                 else:
                     # Online FlashAttention merge: shared prefix KV (0..s0) + causal current chunk (s0..s0+Tc)
                     qc = q.contiguous()
-                    pref_pages = pages[: s0 // P]
-                    # Stream prefix in 16K-token slices so peak temp VRAM stays tiny even at 40K+
-                    o_acc = None
-                    lse_acc = None
-                    slice_p = 256  # 256 * 64 = 16,384 tokens per slice
-                    for sp0 in range(0, len(pref_pages), slice_p):
-                        kp, vp = self.kv.read_pages_bf16(i, pref_pages[sp0 : sp0 + slice_p], self.dt)
-                        kpe = kp.repeat_interleave(G, dim=1) if G > 1 else kp
-                        vpe = vp.repeat_interleave(G, dim=1) if G > 1 else vp
-                        op_, lse_p, *_ = _flash(qc, kpe, vpe, 0.0, False, False, scale=scale)
-                        if o_acc is None:
-                            o_acc, lse_acc = op_.float(), lse_p
-                        else:
-                            mx = torch.maximum(lse_acc, lse_p)
-                            wa = torch.exp(lse_acc - mx)
-                            wb = torch.exp(lse_p - mx)
-                            o_acc = (o_acc * wa.unsqueeze(-1) + op_.float() * wb.unsqueeze(-1)) / (wa + wb).unsqueeze(-1)
-                            lse_acc = mx + torch.log(wa + wb)
+                    if use_cascade_pref:
+                        # Fast Tensor-Core INT8 paged prefix attention (0 BF16 dequant, 0 repeat_interleave!)
+                        o_acc, lse_acc = cascade_prefix_attn_int8(
+                            qc[0].transpose(0, 1),
+                            self.kv.gpu_pool[i],
+                            pref_pages_t,
+                            n_pref_t,
+                            scale,
+                            Hk,
+                            P,
+                            self.kv.v_off,
+                            self.kv.ks_off,
+                            self.kv.vs_off,
+                        )
+                    else:
+                        pref_pages = pages[: s0 // P]
+                        # Stream prefix in 16K-token slices so peak temp VRAM stays tiny even at 40K+
+                        o_acc = None
+                        lse_acc = None
+                        slice_p = 256  # 256 * 64 = 16,384 tokens per slice
+                        for sp0 in range(0, len(pref_pages), slice_p):
+                            kp, vp = self.kv.read_pages_bf16(i, pref_pages[sp0 : sp0 + slice_p], self.dt)
+                            kpe = kp.repeat_interleave(G, dim=1) if G > 1 else kp
+                            vpe = vp.repeat_interleave(G, dim=1) if G > 1 else vp
+                            op_, lse_p, *_ = _flash(qc, kpe, vpe, 0.0, False, False, scale=scale)
+                            if o_acc is None:
+                                o_acc, lse_acc = op_.float(), lse_p
+                            else:
+                                mx = torch.maximum(lse_acc, lse_p)
+                                wa = torch.exp(lse_acc - mx)
+                                wb = torch.exp(lse_p - mx)
+                                o_acc = (o_acc * wa.unsqueeze(-1) + op_.float() * wb.unsqueeze(-1)) / (wa + wb).unsqueeze(-1)
+                                lse_acc = mx + torch.log(wa + wb)
                     kse = kk.repeat_interleave(G, dim=1) if G > 1 else kk
                     vse = v.repeat_interleave(G, dim=1) if G > 1 else v
                     os_, lse_s, *_ = _flash(qc, kse, vse, 0.0, True, False, scale=scale)
