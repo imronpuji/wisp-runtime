@@ -1,4 +1,4 @@
-"""Lightweight Gradio Chat UI for WiSP Runtime OpenAI API (Zero-Sync 128K @ 8 GB VRAM).
+"""Gradio Chat & Multi-User Concurrent Load-Test UI (1 / 10 / 20 / 30 / 40 Users) for WiSP Runtime.
 
 Usage:
   python scripts/gradio_chat.py --api http://127.0.0.1:8001/v1 --port 7860 --share
@@ -6,10 +6,26 @@ Usage:
 
 import argparse
 import json
+import statistics
+import threading
 import time
 import urllib.request
 
 import gradio as gr
+
+
+SAMPLE_PROMPTS = [
+    "Buatkan halaman HTML sederhana untuk Kebun Binatang Semarang menggunakan Tailwind CSS.",
+    "Write a concise Python implementation of a thread-safe LRU cache with O(1) get and put.",
+    "Jelaskan cara kerja MVCC di PostgreSQL dan mengapa VACUUM diperlukan.",
+    "Compare TCP congestion control algorithms: Cubic vs BBR in 5 bullet points.",
+    "Write a fast binary search function in Rust with unit tests.",
+    "Jelaskan perbedaan async/await dan multithreading di Python dengan contoh singkat.",
+    "Write a SQL query to find the top 3 highest-paid employees per department.",
+    "Describe how CUDA graphs eliminate CPU kernel launch overhead in LLM decoding.",
+    "Buatkan bash script untuk monitoring disk usage dan kirim warning jika di atas 80%.",
+    "Explain how FlashAttention reduces HBM memory reads during self-attention.",
+]
 
 
 def _extract_text(content) -> str:
@@ -37,7 +53,6 @@ def make_chat_fn(api_base: str, model_id: str):
             if isinstance(turn, dict):
                 role = turn.get("role", "user")
                 text = _extract_text(turn.get("content", ""))
-                # Strip previous speed footer if present
                 if role == "assistant" and "\n\n---\n*⚡" in text:
                     text = text.split("\n\n---\n*⚡")[0]
                 messages.append({"role": role, "content": text})
@@ -59,10 +74,7 @@ def make_chat_fn(api_base: str, model_id: str):
         ).encode("utf-8")
 
         req = urllib.request.Request(
-            url,
-            data=payload,
-            headers={"Content-Type": "application/json"},
-            method="POST",
+            url, data=payload, headers={"Content-Type": "application/json"}, method="POST"
         )
 
         acc = ""
@@ -85,8 +97,7 @@ def make_chat_fn(api_base: str, model_id: str):
                     choices = chunk.get("choices") or []
                     if not choices:
                         continue
-                    delta = choices[0].get("delta") or {}
-                    tok_txt = delta.get("content") or ""
+                    tok_txt = (choices[0].get("delta") or {}).get("content") or ""
                     if tok_txt:
                         if t_first is None:
                             t_first = time.perf_counter()
@@ -101,9 +112,148 @@ def make_chat_fn(api_base: str, model_id: str):
         ttft = (t_first - t_start) if t_first is not None else (t_end - t_start)
         gen_dt = max(1e-4, (t_end - t_first) if t_first is not None else (t_end - t_start))
         tps = max(1, n_chunks - 1) / gen_dt if n_chunks > 1 else n_chunks / gen_dt
-        yield f"{acc}\n\n---\n*⚡ {tps:.1f} tok/s · {n_chunks} tok · TTFT {ttft:.2f}s (WiSP Zero-Sync 8GB VRAM)*"
+        yield f"{acc}\n\n---\n*⚡ {tps:.1f} tok/s · {n_chunks} tok · TTFT {ttft:.2f}s (WiSP Continuous Batching)*"
 
     return respond
+
+
+def make_loadtest_fn(api_base: str, model_id: str):
+    url = f"{api_base.rstrip('/')}/chat/completions"
+
+    def run_loadtest(n_users, max_tokens, temperature, custom_prompt):
+        n_users = int(n_users)
+        max_tokens = int(max_tokens)
+        temperature = float(temperature)
+        use_custom = (custom_prompt or "").strip()
+
+        states = [
+            {
+                "id": i + 1,
+                "status": "⏳ Queued",
+                "tokens": 0,
+                "ttft": None,
+                "tps": 0.0,
+                "text": "",
+                "done": False,
+                "err": None,
+            }
+            for i in range(n_users)
+        ]
+        lock = threading.Lock()
+        t_wall0 = time.perf_counter()
+
+        def worker(idx: int):
+            prompt = use_custom if use_custom else SAMPLE_PROMPTS[idx % len(SAMPLE_PROMPTS)]
+            payload = json.dumps(
+                {
+                    "model": model_id,
+                    "messages": [{"role": "user", "content": prompt}],
+                    "max_tokens": max_tokens,
+                    "temperature": temperature,
+                    "stream": True,
+                }
+            ).encode("utf-8")
+            req = urllib.request.Request(
+                url, data=payload, headers={"Content-Type": "application/json"}, method="POST"
+            )
+            t0 = time.perf_counter()
+            tf = None
+            n_tok = 0
+            acc = []
+            try:
+                with urllib.request.urlopen(req, timeout=300) as resp:
+                    for raw in resp:
+                        line = raw.decode("utf-8", errors="ignore").strip()
+                        if not line.startswith("data:"):
+                            continue
+                        ds = line[5:].strip()
+                        if ds == "[DONE]":
+                            break
+                        ch = (json.loads(ds).get("choices") or [])
+                        if not ch:
+                            continue
+                        txt = (ch[0].get("delta") or {}).get("content") or ""
+                        if txt:
+                            now = time.perf_counter()
+                            if tf is None:
+                                tf = now
+                            n_tok += 1
+                            acc.append(txt)
+                            gen_dt = max(1e-4, now - tf)
+                            tps = max(1, n_tok - 1) / gen_dt if n_tok > 1 else 0.0
+                            with lock:
+                                st = states[idx]
+                                st["status"] = "⚡ Streaming"
+                                st["tokens"] = n_tok
+                                st["ttft"] = tf - t0
+                                st["tps"] = tps
+                                st["text"] = "".join(acc)
+                now = time.perf_counter()
+                gen_dt = max(1e-4, (now - tf) if tf is not None else (now - t0))
+                tps = max(1, n_tok - 1) / gen_dt if n_tok > 1 else n_tok / gen_dt
+                with lock:
+                    st = states[idx]
+                    st["status"] = "✅ Done"
+                    st["tokens"] = n_tok
+                    st["ttft"] = (tf - t0) if tf is not None else (now - t0)
+                    st["tps"] = tps
+                    st["done"] = True
+            except Exception as e:
+                with lock:
+                    st = states[idx]
+                    st["status"] = "❌ Error"
+                    st["err"] = str(e)
+                    st["done"] = True
+
+        threads = [threading.Thread(target=worker, args=(i,), daemon=True) for i in range(n_users)]
+        for t in threads:
+            t.start()
+
+        def format_snapshot(final: bool = False):
+            elapsed = max(1e-4, time.perf_counter() - t_wall0)
+            with lock:
+                snap = [dict(s) for s in states]
+            tot_toks = sum(s["tokens"] for s in snap)
+            done_cnt = sum(1 for s in snap if s["done"])
+            stream_cnt = sum(1 for s in snap if s["status"].startswith("⚡"))
+            agg_tps = tot_toks / elapsed
+            tps_list = [s["tps"] for s in snap if s["tps"] > 0]
+            med_tps = statistics.median(tps_list) if tps_list else 0.0
+            ttfts = sorted(s["ttft"] for s in snap if s["ttft"] is not None)
+            p50_ttft = statistics.median(ttfts) if ttfts else 0.0
+            p95_ttft = ttfts[int(0.95 * (len(ttfts) - 1))] if ttfts else 0.0
+
+            badge = "✅ **SELESAI**" if final else f"⚡ **RUNNING ({done_cnt}/{n_users} done, {stream_cnt} streaming)**"
+            summary = (
+                f"### {badge}\n\n"
+                f"| Metric | Value |\n|---|---|\n"
+                f"| **Concurrent Users** | `{n_users}` |\n"
+                f"| **Aggregate Throughput** | **`{agg_tps:.1f} tok/s`** |\n"
+                f"| **Median Speed / User** | **`{med_tps:.1f} tok/s`** |\n"
+                f"| **TTFT (p50 / p95)** | `{p50_ttft:.2f}s` / `{p95_ttft:.2f}s` |\n"
+                f"| **Total Tokens / Wall Time** | `{tot_toks:,} tok` in `{elapsed:.2f}s` |\n"
+            )
+            rows = [
+                [
+                    f"User #{s['id']}",
+                    s["status"],
+                    s["tokens"],
+                    f"{s['tps']:.1f}" if s["tps"] > 0 else "-",
+                    f"{s['ttft']:.2f}s" if s["ttft"] is not None else "-",
+                    (s["err"] or s["text"][-120:].replace("\n", " ")),
+                ]
+                for s in snap
+            ]
+            return summary, rows
+
+        while any(t.is_alive() for t in threads):
+            yield format_snapshot(final=False)
+            time.sleep(0.25)
+        for t in threads:
+            t.join()
+        yield format_snapshot(final=True)
+
+    return run_loadtest
 
 
 def main():
@@ -114,20 +264,51 @@ def main():
     ap.add_argument("--share", action=argparse.BooleanOptionalAction, default=True)
     a = ap.parse_args()
 
-    demo = gr.ChatInterface(
-        fn=make_chat_fn(a.api, a.model_id),
-        title="⚡ WiSP Runtime — Qwen3-Coder-30B-A3B (8 GB VRAM, Zero-Sync + SAW-INT4 128K)",
-        description="Connected to local WiSP OpenAI API server with Zero-Sync Single-Graph 48L Decode, Fused QKV INT8, Offline Hadamard V/O Fold & Split-KV FlashDecoding.",
-        additional_inputs=[
-            gr.Slider(64, 4096, value=1024, step=64, label="Max Tokens"),
-            gr.Slider(0.0, 1.2, value=0.6, step=0.05, label="Temperature"),
-            gr.Textbox(
-                value="You are Qwen3-Coder running on WiSP Runtime (8 GB VRAM). Be helpful and concise.",
-                label="System Prompt",
-            ),
-        ],
-    )
-    demo.queue().launch(server_name="0.0.0.0", server_port=a.port, share=a.share)
+    with gr.Blocks(title="⚡ WiSP Runtime — Multi-User Continuous Batching") as demo:
+        gr.Markdown("# ⚡ WiSP Runtime — Qwen3-Coder-30B-A3B (Continuous Batching up to 40 Users)")
+        with gr.Tabs():
+            with gr.Tab("🚀 Multi-User Load Test (10 / 20 / 30 / 40 Users)"):
+                gr.Markdown("Simulasikan **10, 20, 30, atau 40 user chat bersamaan** secara real-time lewat HTTP SSE streaming.")
+                with gr.Row():
+                    preset_users = gr.Radio(
+                        choices=[5, 10, 20, 30, 40],
+                        value=10,
+                        label="Jumlah Concurrent Users",
+                    )
+                    lt_max_tok = gr.Slider(64, 512, value=128, step=32, label="Max Tokens / User")
+                    lt_temp = gr.Slider(0.0, 1.0, value=0.6, step=0.1, label="Temperature")
+                lt_prompt = gr.Textbox(
+                    value="",
+                    placeholder="(Opsional) Kosongkan untuk pakai 10 variasi prompt berbeda antar user, atau isi prompt sendiri...",
+                    label="Custom Prompt (opsional)",
+                )
+                run_btn = gr.Button("🚀 Jalankan Load Test Concurrent Users!", variant="primary")
+                lt_summary = gr.Markdown("Klik tombol di atas untuk mulai load test.")
+                lt_table = gr.Dataframe(
+                    headers=["User", "Status", "Tokens", "tok/s", "TTFT", "Live Output Preview"],
+                    datatype=["str", "str", "number", "str", "str", "str"],
+                    interactive=False,
+                )
+                run_btn.click(
+                    fn=make_loadtest_fn(a.api, a.model_id),
+                    inputs=[preset_users, lt_max_tok, lt_temp, lt_prompt],
+                    outputs=[lt_summary, lt_table],
+                )
+
+            with gr.Tab("💬 1-on-1 Interactive Chat"):
+                gr.ChatInterface(
+                    fn=make_chat_fn(a.api, a.model_id),
+                    additional_inputs=[
+                        gr.Slider(64, 4096, value=1024, step=64, label="Max Tokens"),
+                        gr.Slider(0.0, 1.2, value=0.6, step=0.05, label="Temperature"),
+                        gr.Textbox(
+                            value="You are Qwen3-Coder running on WiSP Runtime. Be helpful and concise.",
+                            label="System Prompt",
+                        ),
+                    ],
+                )
+
+    demo.queue(default_concurrency_limit=64).launch(server_name="0.0.0.0", server_port=a.port, share=a.share)
 
 
 if __name__ == "__main__":

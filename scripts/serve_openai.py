@@ -852,7 +852,7 @@ def main():
             torch.cuda.synchronize()
             print(f"[openai] preloaded 100% ({slots}) experts into VRAM in {time.perf_counter()-t_pl:.2f}s", flush=True)
         eng = ContinuousBatchEngine(model, rt, tok, kv_pool, stop_ids, max_batch=a.max_batch)
-        eng.warmup_graphs((1, 5, 10, 20))
+        eng.warmup_graphs((1, 5, 10, 20, 30, 40))
         eng.start()
         STATE["batch_engine"] = eng
         STATE["rt"] = rt

@@ -190,7 +190,7 @@ class ContinuousBatchEngine:
 
         # Bucketed Single-Graph CUDA Graphs (vLLM / SGLang style) for zero Python dispatch overhead!
         self.MAX_BT = 128  # up to 128 * 64 = 8,192 tokens/user inside CUDA graphs
-        self.buckets = sorted({b for b in (1, 2, 4, 5, 8, 10, 12, 16, 20, 24) if b <= max_batch} | {max_batch})
+        self.buckets = sorted({b for b in (1, 2, 4, 5, 8, 10, 12, 16, 20, 24, 30, 32, 40) if b <= max_batch} | {max_batch})
         self.tok_buf = torch.zeros(max_batch, dtype=torch.long, device=self.dev)
         self.wpos_buf = torch.zeros(max_batch, dtype=torch.int32, device=self.dev)
         self.slen_buf = torch.ones(max_batch, dtype=torch.int32, device=self.dev)
@@ -199,6 +199,7 @@ class ContinuousBatchEngine:
         self.tok_host = torch.zeros(max_batch, dtype=torch.long, pin_memory=True)
         self.wpos_host = torch.zeros(max_batch, dtype=torch.int32, pin_memory=True)
         self.bt_host = torch.zeros((max_batch, self.MAX_BT), dtype=torch.int32, pin_memory=True)
+        self.rep_buf_all = torch.zeros((max_batch, 128), dtype=torch.long, device=self.dev)
         self.batch_graphs: dict[int, torch.cuda.CUDAGraph] = {}
         self._graph_pool = torch.cuda.graph_pool_handle() if self.dev.type == "cuda" else None
 
@@ -431,15 +432,18 @@ class ContinuousBatchEngine:
         if self._graph_pool is not None and max_bt <= self.MAX_BT:
             Bb = next(b for b in self.buckets if b >= B)
             g = self._get_or_capture_graph(Bb)
-            # Fill static pinned host buffers (padded rows B..Bb-1 safely target pad_page=0)
-            self.tok_host[:Bb].zero_()
-            self.wpos_host[:Bb].zero_()
-            self.bt_host[:Bb, :max_bt].zero_()
+            # Fill static pinned host buffers via fast numpy view (0 per-request tensor allocations!)
+            tok_np = self.tok_host.numpy()
+            wpos_np = self.wpos_host.numpy()
+            bt_np = self.bt_host.numpy()
+            tok_np[:Bb] = 0
+            wpos_np[:Bb] = 0
+            bt_np[:Bb, :max_bt] = 0
             for b, r in enumerate(active):
-                self.tok_host[b] = r.next_tok
-                self.wpos_host[b] = r.pos
-                np_r = len(r.pages)
-                self.bt_host[b, :np_r] = torch.tensor(r.pages, dtype=torch.int32)
+                tok_np[b] = r.next_tok
+                wpos_np[b] = r.pos
+                pgs = r.pages
+                bt_np[b, : len(pgs)] = pgs
             self.tok_buf[:Bb].copy_(self.tok_host[:Bb], non_blocking=True)
             self.wpos_buf[:Bb].copy_(self.wpos_host[:Bb], non_blocking=True)
             self.slen_buf[:Bb].copy_(self.wpos_buf[:Bb] + 1)
@@ -449,8 +453,9 @@ class ContinuousBatchEngine:
         else:
             bt = torch.zeros((B, max_bt), dtype=torch.int32, device=self.dev)
             bt_h = torch.zeros((B, max_bt), dtype=torch.int32)
+            bt_np = bt_h.numpy()
             for b, r in enumerate(active):
-                bt_h[b, : len(r.pages)] = torch.tensor(r.pages, dtype=torch.int32)
+                bt_np[b, : len(r.pages)] = r.pages
             bt.copy_(bt_h, non_blocking=True)
             tok_t = torch.tensor([r.next_tok for r in active], dtype=torch.long, device=self.dev)
             wpos_t = torch.tensor([r.pos for r in active], dtype=torch.int32, device=self.dev)
@@ -459,15 +464,39 @@ class ContinuousBatchEngine:
         self.stats["steps"] += 1
         self.stats["tokens"] += B
 
+        # Vectorized Batched GPU Sampling: 1 launch + 1 single .tolist() sync for ALL B users!
+        lf = logits.float()  # [B, V]
+        # Apply per-request repetition penalty on GPU without CPU sync
+        for b, r in enumerate(active):
+            if r.rep_penalty > 1.0 and r.rep_n > 0:
+                seen = r.rep_buf[: min(r.rep_n, 128)]
+                sc = lf[b].index_select(0, seen)
+                sc = torch.where(sc > 0, sc / r.rep_penalty, sc * r.rep_penalty)
+                lf[b].index_copy_(0, seen, sc)
+        temps = torch.tensor([max(r.temp, 1e-6) for r in active], dtype=torch.float32, device=self.dev)
+        greedy = torch.tensor([r.temp <= 0.0 for r in active], dtype=torch.bool, device=self.dev)
+        top_k = min(max(r.top_k for r in active), lf.shape[-1])
+        top_v, top_i = (lf / temps[:, None]).topk(top_k, dim=-1)  # [B, K]
+        probs = torch.softmax(top_v, dim=-1)
+        top_ps = torch.tensor([r.top_p for r in active], dtype=torch.float32, device=self.dev)
+        cdf = torch.cumsum(probs, dim=-1)
+        mask = (cdf - probs) > top_ps[:, None]
+        probs = probs.masked_fill(mask, 0.0)
+        probs = probs / probs.sum(dim=-1, keepdim=True).clamp_min(1e-9)
+        samp = top_i.gather(-1, torch.multinomial(probs, 1)).squeeze(-1)  # [B]
+        if greedy.any():
+            samp = torch.where(greedy, top_i[:, 0], samp)
+        # Update per-request GPU rep_buf in-place on GPU, then ONE single .tolist() sync!
+        for b, r in enumerate(active):
+            r.rep_buf[r.rep_n % 128] = samp[b]
+            r.rep_n += 1
+        tok_ids = samp.tolist()
+
         still_active = []
         for b, req in enumerate(active):
             req.pos += 1
-            tok_id = _sample_one(
-                logits[b], req.temp, req.top_p, req.top_k, req.rep_penalty, req.rep_buf, min(req.rep_n, 128)
-            )
+            tok_id = tok_ids[b]
             req.next_tok = tok_id
-            req.rep_buf[req.rep_n % 128] = tok_id
-            req.rep_n += 1
             req.generated += 1
             if tok_id in self.stop_ids or req.generated >= req.max_new:
                 if tok_id not in self.stop_ids:
@@ -505,9 +534,9 @@ class ContinuousBatchEngine:
             if not self._running:
                 break
 
-            # Admit pending requests up to max_batch (prefill up to 4 per cycle so decode stays low-latency)
+            # Admit pending requests up to max_batch (up to 8 per cycle for fast burst ramp-up)
             admitted = 0
-            while pending and len(active) < self.max_batch and admitted < 4:
+            while pending and len(active) < self.max_batch and admitted < 8:
                 req = pending[0]
                 if not self._prefill_one(req):
                     break  # wait for KV pages
