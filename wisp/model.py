@@ -12,9 +12,15 @@ from .moe import Runtime, attach
 
 
 def nbytes_of(model):
-    return sum(p.numel() * p.element_size() for p in model.parameters()) + sum(
-        b.numel() * b.element_size() for b in model.buffers()
-    )
+    seen = set()
+    total = 0
+    for t in (*model.parameters(), *model.buffers()):
+        s = t.untyped_storage()
+        key = (t.device, s.data_ptr())
+        if key not in seen:
+            seen.add(key)
+            total += s.nbytes()
+    return total
 
 
 def load_skeleton(model_dir, rt, device="cuda"):

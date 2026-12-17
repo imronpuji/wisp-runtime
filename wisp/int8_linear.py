@@ -68,9 +68,104 @@ class Int8Embedding(nn.Module):
 
 
 @torch.no_grad()
-def quantize_nonexperts_int8(model):
+def fuse_qkv_int8(model):
+    """Fuse q_proj, k_proj, v_proj Int8Linear layers into a single zero-copy `at.qkv_proj` for 1-launch decode."""
+    fused = 0
+    for layer in model.model.layers:
+        at = layer.self_attn
+        if hasattr(at, "qkv_proj"):
+            continue
+        q, k, v = getattr(at, "q_proj", None), getattr(at, "k_proj", None), getattr(at, "v_proj", None)
+        if not (isinstance(q, Int8Linear) and isinstance(k, Int8Linear) and isinstance(v, Int8Linear)):
+            continue
+        if q.K != k.K or q.K != v.K:
+            continue
+        w_qkv = torch.cat([q.weight, k.weight, v.weight], dim=0).contiguous()
+        s_qkv = torch.cat([q.scale, k.scale, v.scale], dim=0).contiguous()
+        if q.bias is not None or k.bias is not None or v.bias is not None:
+            dt = (q.bias if q.bias is not None else (k.bias if k.bias is not None else v.bias)).dtype
+            dev = w_qkv.device
+            bq = q.bias if q.bias is not None else torch.zeros(q.N, device=dev, dtype=dt)
+            bk = k.bias if k.bias is not None else torch.zeros(k.N, device=dev, dtype=dt)
+            bv = v.bias if v.bias is not None else torch.zeros(v.N, device=dev, dtype=dt)
+            b_qkv = torch.cat([bq, bk, bv], dim=0).contiguous()
+        else:
+            b_qkv = None
+        at.qkv_proj = Int8Linear(w_qkv, s_qkv, b_qkv)
+        nq, nk = q.N, k.N
+        # Point q/k/v_proj buffers to zero-copy slices of qkv_proj (0 extra VRAM, keeps HF/prefill compatible!)
+        q.weight = w_qkv[:nq]
+        q.scale = s_qkv[:nq]
+        k.weight = w_qkv[nq : nq + nk]
+        k.scale = s_qkv[nq : nq + nk]
+        v.weight = w_qkv[nq + nk :]
+        v.scale = s_qkv[nq + nk :]
+        if b_qkv is not None:
+            if q.bias is not None:
+                q.bias = b_qkv[:nq]
+            if k.bias is not None:
+                k.bias = b_qkv[nq : nq + nk]
+            if v.bias is not None:
+                v.bias = b_qkv[nq + nk :]
+        fused += 1
+    if fused and torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    return model
+
+
+@torch.no_grad()
+def fold_hadamard_vo(model, h_rot: torch.Tensor):
+    """Offline Hadamard weight folding for SAW-INT4: folds orthogonal symmetric H into v_proj and o_proj.
+
+    Eliminates runtime V rotation and O inverse-rotation matmuls in both prefill and decode (100% exact).
+    Works whether called before or after `quantize_nonexperts_int8` / `fuse_qkv_int8` (idempotent).
+    """
+    if getattr(model, "_wisp_vo_hadamard_folded", False):
+        return model
+    cfg = model.config
+    Hq = cfg.num_attention_heads
+    Hk = cfg.num_key_value_heads
+    D = getattr(cfg, "head_dim", None) or (cfg.hidden_size // Hq)
+    H_f = h_rot.float()
+    for layer in model.model.layers:
+        at = layer.self_attn
+        H_d = H_f.to(device=at.v_proj.weight.device)
+        # Fold H into v_proj: W_v'[h] = H @ W_v[h]
+        vp = at.v_proj
+        if isinstance(vp, Int8Linear):
+            w = vp.weight.float() * vp.scale.float().unsqueeze(1)
+            wf = torch.einsum("ij,hjk->hik", H_d, w.view(Hk, D, -1)).reshape_as(w)
+            wq, sc = _quant_per_row_int8(wf)
+            vp.weight.copy_(wq)
+            vp.scale.copy_(sc)
+            if vp.bias is not None:
+                bf = torch.einsum("ij,hj->hi", H_d, vp.bias.float().view(Hk, D)).reshape_as(vp.bias)
+                vp.bias.copy_(bf.to(vp.bias.dtype))
+        elif isinstance(vp, nn.Linear):
+            wf = torch.einsum("ij,hjk->hik", H_d, vp.weight.float().view(Hk, D, -1)).reshape_as(vp.weight)
+            vp.weight.copy_(wf.to(vp.weight.dtype))
+            if vp.bias is not None:
+                bf = torch.einsum("ij,hj->hi", H_d, vp.bias.float().view(Hk, D)).reshape_as(vp.bias)
+                vp.bias.copy_(bf.to(vp.bias.dtype))
+        # Fold H into o_proj: W_o'[:, h] = W_o[:, h] @ H
+        op = at.o_proj
+        if isinstance(op, Int8Linear):
+            w = op.weight.float() * op.scale.float().unsqueeze(1)
+            wf = torch.einsum("ahd,dk->ahk", w.view(-1, Hq, D), H_d).reshape_as(w)
+            wq, sc = _quant_per_row_int8(wf)
+            op.weight.copy_(wq)
+            op.scale.copy_(sc)
+        elif isinstance(op, nn.Linear):
+            wf = torch.einsum("ahd,dk->ahk", op.weight.float().view(-1, Hq, D), H_d).reshape_as(op.weight)
+            op.weight.copy_(wf.to(op.weight.dtype))
+    model._wisp_vo_hadamard_folded = True
+    return model
+
+
+@torch.no_grad()
+def quantize_nonexperts_int8(model, fuse_qkv: bool = True):
     """Quantize attention projections (q/k/v/o_proj), lm_head, and embed_tokens to per-channel INT8 in place.
-    Keeps MoE router gates and RMSNorms in BF16."""
+    Keeps MoE router gates and RMSNorms in BF16. Fuses QKV projections by default."""
     from .model import nbytes_of
 
     before = nbytes_of(model)
@@ -84,6 +179,8 @@ def quantize_nonexperts_int8(model):
             mod = getattr(at, name, None)
             if isinstance(mod, nn.Linear):
                 setattr(at, name, Int8Linear.from_linear(mod))
+    if fuse_qkv:
+        fuse_qkv_int8(model)
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
     after = nbytes_of(model)

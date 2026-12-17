@@ -51,12 +51,16 @@ class GraphDecoder:
         miss_skip_thresh=0.0,
         sub_ratio=0.0,
         min_keep=None,
+        zero_sync=False,
+        max_admit_per_tok=16,
     ):
         assert kv_bits in (8, 16), f"unsupported kv_bits={kv_bits}"
         self.model, self.rt = model, rt
         self.kv_bits = kv_bits
         self.miss_skip_thresh = float(miss_skip_thresh)
         self.sub_ratio = float(sub_ratio)
+        self.zero_sync = bool(zero_sync)
+        self.max_admit_per_tok = int(max_admit_per_tok)
         cfg = model.config
         self.L, self.H = cfg.num_hidden_layers, cfg.hidden_size
         self.Hq, self.Hk = cfg.num_attention_heads, cfg.num_key_value_heads
@@ -85,10 +89,15 @@ class GraphDecoder:
         self.prefetch = bool(rt is not None and getattr(rt, "prefetch", False))
         row_len = 2 * self.cand_k + (self.k if self.prefetch else 0)
         self.row = torch.zeros(1, row_len, dtype=torch.float32, device=self.dev)
+        self.row_host = torch.zeros(1, row_len, dtype=torch.float32, pin_memory=self.cuda)
         self.logits = torch.zeros(1, cfg.vocab_size, **d)
         self.meta_dev = torch.zeros(2 * self.k, dtype=torch.float32, device=self.dev)
         self.meta_host = torch.zeros(2 * self.k, dtype=torch.float32, pin_memory=self.cuda)
-        self.graphs, self._key, self.pos = None, None, 0
+        self.slot_table = torch.full((self.L, self.E), -1, dtype=torch.int32, device=self.dev)
+        self.slot_table_host = torch.full((self.L, self.E), -1, dtype=torch.int32, pin_memory=self.cuda)
+        self.trace_dev = torch.zeros((self.L, self.k), dtype=torch.int32, device=self.dev)
+        self.trace_host = torch.zeros((self.L, self.k), dtype=torch.int32, pin_memory=self.cuda)
+        self.graphs, self.full_graph, self._key, self.pos = None, None, None, 0
 
     def _alloc(self, tmax):
         """(Re)allocate the static KV buffers for `tmax` positions, keeping the first `pos` entries."""
@@ -127,6 +136,7 @@ class GraphDecoder:
         if tmax == self.tmax:
             return
         self.graphs = None
+        self.full_graph = None
         if self.cuda:
             torch.cuda.synchronize()
         self._alloc(tmax)
@@ -200,6 +210,8 @@ class GraphDecoder:
                 h = h + (y[0] if isinstance(y, tuple) else y)
             logits = self.model.lm_head(self.model.model.norm(h[:, -1:])).view(1, -1)
         self.pos = start + ids.numel()
+        if self.zero_sync and self.rt is not None and self.rt.cache is not None:
+            self._sync_slot_table()
         return logits
 
     # ---------------------------------------------------------------- graph body
@@ -208,9 +220,16 @@ class GraphDecoder:
         at, blk = L.self_attn, L.mlp
         Hq, Hk, D, H, G, k = self.Hq, self.Hk, self.D, self.H, self.G, self.k
         xn = L.input_layernorm(h)
-        q = at.q_norm(at.q_proj(xn).view(1, 1, Hq, D)).transpose(1, 2)
-        kk = at.k_norm(at.k_proj(xn).view(1, 1, Hk, D)).transpose(1, 2)
-        v = at.v_proj(xn).view(1, 1, Hk, D).transpose(1, 2).contiguous()
+        if hasattr(at, "qkv_proj"):
+            qkv = at.qkv_proj(xn)
+            q_raw, k_raw, v_raw = qkv.split((Hq * D, Hk * D, Hk * D), dim=-1)
+            q = at.q_norm(q_raw.view(1, 1, Hq, D)).transpose(1, 2)
+            kk = at.k_norm(k_raw.view(1, 1, Hk, D)).transpose(1, 2)
+            v = v_raw.view(1, 1, Hk, D).transpose(1, 2).contiguous()
+        else:
+            q = at.q_norm(at.q_proj(xn).view(1, 1, Hq, D)).transpose(1, 2)
+            kk = at.k_norm(at.k_proj(xn).view(1, 1, Hk, D)).transpose(1, 2)
+            v = at.v_proj(xn).view(1, 1, Hk, D).transpose(1, 2).contiguous()
         pos = self.ctl[1:2]
         cos = self.cos.index_select(0, pos).view(1, 1, D)
         sin = self.sin.index_select(0, pos).view(1, 1, D)
@@ -365,10 +384,107 @@ class GraphDecoder:
             nb = (i + 1) * self.E
             st["prefetched"] += cache.prefetch([nb + int(e) for e in set(row[2 * k : 3 * k])], list(slots))
 
+    def _sync_slot_table(self):
+        """Sync GPU resident indirection table [L, E] from CPU CacheCore.key2slot (24 KB)."""
+        cache = self.rt.cache
+        arr = self.slot_table_host.numpy()
+        arr.fill(-1)
+        E = self.E
+        for key, slot in cache.core.key2slot.items():
+            arr[key // E, key % E] = slot
+        self.slot_table.copy_(self.slot_table_host, non_blocking=True)
+
+    def _full_token_body(self):
+        """Zero-Sync single-graph 48-layer decode body: 0 host syncs between layers!"""
+        from .kernels import gpu_cam_route, gqa_decode_attn, rope_decode
+
+        h = self.model.model.embed_tokens(self.ctl[0:1].view(1, 1))
+        pos = self.ctl[1:2]
+        cos = self.cos.index_select(0, pos).view(1, 1, self.D)
+        sin = self.sin.index_select(0, pos).view(1, 1, self.D)
+        Hq, Hk, D, H, k = self.Hq, self.Hk, self.D, self.H, self.k
+        sub_r = self.sub_ratio if self.sub_ratio > 0.0 else 0.65
+        for i, L in enumerate(self.layers):
+            at, blk = L.self_attn, L.mlp
+            xn = L.input_layernorm(h)
+            if hasattr(at, "qkv_proj"):
+                qkv = at.qkv_proj(xn)
+                q_raw, k_raw, v_raw = qkv.split((Hq * D, Hk * D, Hk * D), dim=-1)
+                q = at.q_norm(q_raw.view(1, 1, Hq, D)).transpose(1, 2)
+                kk = at.k_norm(k_raw.view(1, 1, Hk, D)).transpose(1, 2)
+                v = v_raw.view(1, 1, Hk, D).transpose(1, 2).contiguous()
+            else:
+                q = at.q_norm(at.q_proj(xn).view(1, 1, Hq, D)).transpose(1, 2)
+                kk = at.k_norm(at.k_proj(xn).view(1, 1, Hk, D)).transpose(1, 2)
+                v = at.v_proj(xn).view(1, 1, Hk, D).transpose(1, 2).contiguous()
+            q, kk = rope_decode(q, kk, cos, sin)
+            scale = getattr(at, "scaling", D**-0.5)
+            if self.kv_bits == 8:
+                kq, ks = _quant_kv(kk)
+                vq, vs = _quant_kv(v)
+                self.kc[i].index_copy_(2, pos, kq)
+                self.vc[i].index_copy_(2, pos, vq)
+                self.ks[i].index_copy_(2, pos, ks)
+                self.vs[i].index_copy_(2, pos, vs)
+                o = gqa_decode_attn(q, self.kc[i], self.vc[i], pos, scale, self.ks[i], self.vs[i])
+            else:
+                self.kc[i].index_copy_(2, pos, kk)
+                self.vc[i].index_copy_(2, pos, v)
+                o = gqa_decode_attn(q, self.kc[i], self.vc[i], pos, scale)
+            hm = h + at.o_proj(o.reshape(1, 1, Hq * D))
+            xn2 = L.post_attention_layernorm(hm)
+            r_logits = blk.gate(xn2.view(1, H))
+            gpu_cam_route(
+                r_logits,
+                self.slot_table[i],
+                self.meta_dev,
+                self.trace_dev[i],
+                k,
+                norm_topk=blk.norm_topk,
+                sub_ratio=sub_r,
+                miss_skip=self.miss_skip_thresh,
+            )
+            self.xn.copy_(xn2)
+            h = hm + self._moe(i)
+        self.logits.copy_(self.model.lm_head(self.model.model.norm(h)).view(1, -1))
+
+    @torch.no_grad()
+    def _post_token_refill(self):
+        """1x/token async cache update + refill for missed experts logged during zero-sync graph."""
+        cache = self.rt.cache
+        core = cache.core
+        self.trace_host.copy_(self.trace_dev)
+        tr = self.trace_host.numpy()
+        E, L = self.E, self.L
+        misses = []
+        hit_slots = []
+        hits = 0
+        # Collect hits and rank-prioritized misses across ALL 48 layers (rank 0 first, then rank 1, ...)
+        for j in range(self.k):
+            for i in range(L):
+                key = i * E + int(tr[i, j])
+                s = core.lookup(key)
+                if s is not None:
+                    hits += 1
+                    hit_slots.append(s)
+                else:
+                    misses.append(key)
+        core.stats["hits"] += hits
+        core.stats["misses"] += len(misses)
+        core.stats["calls"] += L
+        self.rt.stats["layer_calls"] += L
+        self.rt.stats["gpu_experts"] += L * self.k
+        if misses and self.max_admit_per_tok > 0:
+            # Admit up to max_admit_per_tok missed experts asynchronously on copy_stream
+            to_load = misses[: self.max_admit_per_tok]
+            n_adm = cache.admit_async(to_load, hit_slots)
+            if n_adm > 0:
+                self._sync_slot_table()
+
     # ---------------------------------------------------------------- capture / run
     def _cache_key(self):
         c = self.rt.cache
-        return (c.gpu.data_ptr(), c.store.bits, self.prefetch)
+        return (c.gpu.data_ptr(), c.store.bits, self.prefetch, self.zero_sync)
 
     @torch.no_grad()
     def capture(self):
@@ -377,7 +493,9 @@ class GraphDecoder:
         row_len = 2 * self.cand_k + (k if self.prefetch else 0)
         if self.row.shape[1] != row_len:
             self.row = torch.zeros(1, row_len, dtype=torch.float32, device=self.dev)
+            self.row_host = torch.zeros(1, row_len, dtype=torch.float32, pin_memory=self.cuda)
         self.graphs = None
+        self.full_graph = None
         # the warm-up below really executes the segments, which writes K/V at `ctl[1]`: aim it at the last slot and put
         # whatever was there back, so capturing in the middle of a conversation cannot corrupt the loaded context
         wp = self.tmax - 1
@@ -393,13 +511,18 @@ class GraphDecoder:
         hn[:k] = range(k)
         hn[k:] = 1.0 / k
         self.meta_dev.copy_(self.meta_host)
+        if self.zero_sync:
+            self._sync_slot_table()
         torch.cuda.synchronize()
         s = torch.cuda.Stream()
         s.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(s):  # warm-up: compiles the Triton kernels, inits cuBLAS
             for _ in range(2):
-                for j in range(self.L + 1):
-                    self._seg(j)
+                if self.zero_sync:
+                    self._full_token_body()
+                else:
+                    for j in range(self.L + 1):
+                        self._seg(j)
         torch.cuda.current_stream().wait_stream(s)
         torch.cuda.synchronize()
         for i, (kk, vv) in enumerate(saved):
@@ -410,13 +533,19 @@ class GraphDecoder:
                 self.ks[i][:, :, wp].copy_(ks)
                 self.vs[i][:, :, wp].copy_(vs)
         pool = torch.cuda.graph_pool_handle()
-        graphs = []
-        for j in range(self.L + 1):
+        if self.zero_sync:
             g = torch.cuda.CUDAGraph()
             with torch.cuda.graph(g, pool=pool):
-                self._seg(j)
-            graphs.append(g)
-        self.graphs, self._key = graphs, self._cache_key()
+                self._full_token_body()
+            self.full_graph, self._key = g, self._cache_key()
+        else:
+            graphs = []
+            for j in range(self.L + 1):
+                g = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(g, pool=pool):
+                    self._seg(j)
+                graphs.append(g)
+            self.graphs, self._key = graphs, self._cache_key()
         torch.cuda.synchronize()
 
     def _run(self, j):
@@ -446,13 +575,28 @@ class GraphDecoder:
     def next(self, token):
         """token: LongTensor [1] (or [1,1]) on the device -> logits [1, V] for the following position."""
         assert self.pos < self.tmax, "context full"
+        if self.zero_sync:
+            if self.use_graph and (self.full_graph is None or self._key != self._cache_key()):
+                self.capture()
+            elif self.full_graph is not None:
+                self.rt.cache.sync_compute()
+            self.ctl[0:1].copy_(token.reshape(1))
+            self.ctl[1].fill_(self.pos)
+            if self.full_graph is not None:
+                self.full_graph.replay()
+            else:
+                self._full_token_body()
+            self._post_token_refill()
+            self.pos += 1
+            return self.logits
         if self.use_graph and (self.graphs is None or self._key != self._cache_key()):
             self.capture()
         self.ctl[0:1].copy_(token.reshape(1))
         self.ctl[1].fill_(self.pos)
         self._run(0)
         for i in range(self.L):
-            self._prepare(i, self.row.cpu()[0].tolist())  # the one sync per layer
+            self.row_host.copy_(self.row)
+            self._prepare(i, self.row_host[0].tolist())  # the one sync per layer
             self._run(i + 1)
         self.pos += 1
         return self.logits

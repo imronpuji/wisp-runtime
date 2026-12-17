@@ -38,6 +38,8 @@ class ExpertCache:
         self.gpu_rows = self.gpu.unbind(0)  # pre-built views: no per-copy indexing work on the CPU
         self.host_rows = store.host.unbind(0)
         self.copy_stream = torch.cuda.Stream(self.device)
+        self._ev_comp = torch.cuda.Event() if self.device.type == "cuda" else None
+        self._ev_copy = torch.cuda.Event() if self.device.type == "cuda" else None
         self.evt = None
         self.bytes_h2d = 0
         self.n_loads = 0
@@ -51,7 +53,7 @@ class ExpertCache:
         """Async host->GPU copies of [(key, slot)] on the side stream, ordered after queued compute."""
         if not pairs:
             return
-        e = torch.cuda.Event()
+        e = self._ev_comp
         e.record(torch.cuda.current_stream(self.device))  # slots may still be read by queued kernels
         with torch.cuda.stream(self.copy_stream):
             self.copy_stream.wait_event(e)
@@ -69,7 +71,7 @@ class ExpertCache:
                     W = dequant_fast(self.staging[: len(part)], st.n, st.bits, st.group)
                     idx = torch.tensor([s for _, s in part], device=self.device)
                     bf.index_copy_(0, idx, W)
-        done = torch.cuda.Event()
+        done = self._ev_copy
         done.record(self.copy_stream)
         self.evt = done
         self.bytes_h2d += len(pairs) * self.store.nbytes
@@ -79,6 +81,7 @@ class ExpertCache:
         """Make the current compute stream wait for all issued copies."""
         if self.evt is not None:
             torch.cuda.current_stream(self.device).wait_event(self.evt)
+            self.evt = None
 
     def sync_all(self):
         torch.cuda.synchronize(self.device)

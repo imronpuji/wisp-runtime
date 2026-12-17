@@ -164,28 +164,31 @@ def _down_sum_kernel(
     cols = tl.arange(0, HALF)
     total = tl.zeros([BLOCK_R], dtype=tl.float32)
     for j in range(K):
-        slot = tl.load(meta_ptr + j).to(tl.int64)
         wj = tl.load(meta_ptr + K + j)
-        base = pool_ptr + slot * NBYTES
-        sc_ptr = (base + NCODE).to(tl.pointer_type(tl.float16))
-        mn_ptr = (base + NCODE + 2 * NG).to(tl.pointer_type(tl.float16))
-        acc = tl.zeros([BLOCK_R], dtype=tl.float32)
-        for c in range(GPR):
-            ae = tl.load(a_ptr + j * I + c * GROUP + 2 * cols)
-            ao = tl.load(a_ptr + j * I + c * GROUP + 2 * cols + 1)
-            asum = tl.sum(ae, axis=0) + tl.sum(ao, axis=0)
-            boff = 2 * NHALF + rows64[:, None] * (I // 2) + c * HALF + cols[None, :]
-            b = tl.load(base + boff, mask=rmask[:, None], other=0)
-            dot = tl.sum((b & 15).to(tl.float32) * ae[None, :] + (b >> 4).to(tl.float32) * ao[None, :], axis=1)
-            g = 2 * NGM + rows64 * GPR + c
-            s = tl.load(sc_ptr + g, mask=rmask, other=0.0).to(tl.float32)
-            m = tl.load(mn_ptr + g, mask=rmask, other=0.0).to(tl.float32)
-            acc += s * dot + m * asum
-        total += wj * acc
+        if wj != 0.0:
+            slot = tl.load(meta_ptr + j).to(tl.int64)
+            base = pool_ptr + slot * NBYTES
+            sc_ptr = (base + NCODE).to(tl.pointer_type(tl.float16))
+            mn_ptr = (base + NCODE + 2 * NG).to(tl.pointer_type(tl.float16))
+            acc = tl.zeros([BLOCK_R], dtype=tl.float32)
+            for c in range(GPR):
+                ae = tl.load(a_ptr + j * I + c * GROUP + 2 * cols)
+                ao = tl.load(a_ptr + j * I + c * GROUP + 2 * cols + 1)
+                asum = tl.sum(ae, axis=0) + tl.sum(ao, axis=0)
+                boff = 2 * NHALF + rows64[:, None] * (I // 2) + c * HALF + cols[None, :]
+                b = tl.load(base + boff, mask=rmask[:, None], other=0)
+                dot = tl.sum((b & 15).to(tl.float32) * ae[None, :] + (b >> 4).to(tl.float32) * ao[None, :], axis=1)
+                g = 2 * NGM + rows64 * GPR + c
+                s = tl.load(sc_ptr + g, mask=rmask, other=0.0).to(tl.float32)
+                m = tl.load(mn_ptr + g, mask=rmask, other=0.0).to(tl.float32)
+                acc += s * dot + m * asum
+            total += wj * acc
     tl.store(out_ptr + rows, total, mask=rmask)
 
 
-def moe_decode_q4_fast(pool, meta, x, k, n, H, I, group=128, block_gu=32, block_down=8, num_warps=4):
+def moe_decode_q4_fast(
+    pool, meta, x, k, n, H, I, group=128, block_gu=16, block_down=8, num_warps=4, num_warps_down=2
+):
     """Like moe_decode_q4 but with 2 kernel launches in total and one packed routing buffer.
     meta: float32 [2k] on the GPU = [slot_0..slot_{k-1}, w_0..w_{k-1}]. Returns [H] in x.dtype."""
     assert H % group == 0 and I % group == 0 and n == H * I
@@ -198,7 +201,7 @@ def moe_decode_q4_fast(pool, meta, x, k, n, H, I, group=128, block_gu=32, block_
     _gate_up_kernel[(triton.cdiv(I, block_gu), k)](pool, meta, x, a, num_warps=num_warps, BLOCK_R=block_gu, **meta_kw)
     out = torch.empty((H,), dtype=x.dtype, device=x.device)
     _down_sum_kernel[(triton.cdiv(H, block_down),)](
-        pool, meta, a, out, num_warps=num_warps, K=k, BLOCK_R=block_down, **meta_kw
+        pool, meta, a, out, num_warps=num_warps_down, K=k, BLOCK_R=block_down, **meta_kw
     )
     return out
 
@@ -324,48 +327,51 @@ def _down_sum_kernel3(
     oct = tl.arange(0, OCT).to(tl.int64)
     total = tl.zeros([BLOCK_R], dtype=tl.float32)
     for j in range(K):
-        slot = tl.load(meta_ptr + j).to(tl.int64)
         wj = tl.load(meta_ptr + K + j)
-        base = pool_ptr + slot * NBYTES
-        sc_ptr = (base + NCODE).to(tl.pointer_type(tl.float16))
-        mn_ptr = (base + NCODE + 2 * NG).to(tl.pointer_type(tl.float16))
-        acc = tl.zeros([BLOCK_R], dtype=tl.float32)
-        for c in range(GPR):
-            ab = a_ptr + j * I + c * GROUP + oct * 8
-            a0 = tl.load(ab + 0)
-            a1 = tl.load(ab + 1)
-            a2 = tl.load(ab + 2)
-            a3 = tl.load(ab + 3)
-            a4 = tl.load(ab + 4)
-            a5 = tl.load(ab + 5)
-            a6 = tl.load(ab + 6)
-            a7 = tl.load(ab + 7)
-            asum = tl.sum(a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7, axis=0)
-            boff = 2 * NMAT_B + rows64[:, None] * ROW_B + c * GRP_B + oct[None, :] * 3
-            b0 = tl.load(base + boff, mask=rmask[:, None], other=0).to(tl.int32)
-            b1 = tl.load(base + boff + 1, mask=rmask[:, None], other=0).to(tl.int32)
-            b2 = tl.load(base + boff + 2, mask=rmask[:, None], other=0).to(tl.int32)
-            v = b0 | (b1 << 8) | (b2 << 16)
-            dot = tl.sum(
-                (v & 7).to(tl.float32) * a0[None, :]
-                + ((v >> 3) & 7).to(tl.float32) * a1[None, :]
-                + ((v >> 6) & 7).to(tl.float32) * a2[None, :]
-                + ((v >> 9) & 7).to(tl.float32) * a3[None, :]
-                + ((v >> 12) & 7).to(tl.float32) * a4[None, :]
-                + ((v >> 15) & 7).to(tl.float32) * a5[None, :]
-                + ((v >> 18) & 7).to(tl.float32) * a6[None, :]
-                + ((v >> 21) & 7).to(tl.float32) * a7[None, :],
-                axis=1,
-            )
-            g = 2 * NGM + rows64 * GPR + c
-            s = tl.load(sc_ptr + g, mask=rmask, other=0.0).to(tl.float32)
-            m = tl.load(mn_ptr + g, mask=rmask, other=0.0).to(tl.float32)
-            acc += s * dot + m * asum
-        total += wj * acc
+        if wj != 0.0:
+            slot = tl.load(meta_ptr + j).to(tl.int64)
+            base = pool_ptr + slot * NBYTES
+            sc_ptr = (base + NCODE).to(tl.pointer_type(tl.float16))
+            mn_ptr = (base + NCODE + 2 * NG).to(tl.pointer_type(tl.float16))
+            acc = tl.zeros([BLOCK_R], dtype=tl.float32)
+            for c in range(GPR):
+                ab = a_ptr + j * I + c * GROUP + oct * 8
+                a0 = tl.load(ab + 0)
+                a1 = tl.load(ab + 1)
+                a2 = tl.load(ab + 2)
+                a3 = tl.load(ab + 3)
+                a4 = tl.load(ab + 4)
+                a5 = tl.load(ab + 5)
+                a6 = tl.load(ab + 6)
+                a7 = tl.load(ab + 7)
+                asum = tl.sum(a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7, axis=0)
+                boff = 2 * NMAT_B + rows64[:, None] * ROW_B + c * GRP_B + oct[None, :] * 3
+                b0 = tl.load(base + boff, mask=rmask[:, None], other=0).to(tl.int32)
+                b1 = tl.load(base + boff + 1, mask=rmask[:, None], other=0).to(tl.int32)
+                b2 = tl.load(base + boff + 2, mask=rmask[:, None], other=0).to(tl.int32)
+                v = b0 | (b1 << 8) | (b2 << 16)
+                dot = tl.sum(
+                    (v & 7).to(tl.float32) * a0[None, :]
+                    + ((v >> 3) & 7).to(tl.float32) * a1[None, :]
+                    + ((v >> 6) & 7).to(tl.float32) * a2[None, :]
+                    + ((v >> 9) & 7).to(tl.float32) * a3[None, :]
+                    + ((v >> 12) & 7).to(tl.float32) * a4[None, :]
+                    + ((v >> 15) & 7).to(tl.float32) * a5[None, :]
+                    + ((v >> 18) & 7).to(tl.float32) * a6[None, :]
+                    + ((v >> 21) & 7).to(tl.float32) * a7[None, :],
+                    axis=1,
+                )
+                g = 2 * NGM + rows64 * GPR + c
+                s = tl.load(sc_ptr + g, mask=rmask, other=0.0).to(tl.float32)
+                m = tl.load(mn_ptr + g, mask=rmask, other=0.0).to(tl.float32)
+                acc += s * dot + m * asum
+            total += wj * acc
     tl.store(out_ptr + rows, total, mask=rmask)
 
 
-def moe_decode_q3_fast(pool, meta, x, k, n, H, I, group=128, block_gu=8, block_down=16, num_warps=4):
+def moe_decode_q3_fast(
+    pool, meta, x, k, n, H, I, group=128, block_gu=16, block_down=4, num_warps=4, num_warps_down=2
+):
     """3-bit twin of moe_decode_q4_fast (same meta layout: float32 [slots..., weights...])."""
     assert H % group == 0 and I % group == 0 and group % 8 == 0 and n == H * I
     nbytes = pool.shape[1]
@@ -377,7 +383,7 @@ def moe_decode_q3_fast(pool, meta, x, k, n, H, I, group=128, block_gu=8, block_d
     _gate_up_kernel3[(triton.cdiv(I, block_gu), k)](pool, meta, x, a, num_warps=num_warps, BLOCK_R=block_gu, **kw)
     out = torch.empty((H,), dtype=x.dtype, device=x.device)
     _down_sum_kernel3[(triton.cdiv(H, block_down),)](
-        pool, meta, a, out, num_warps=num_warps, K=k, BLOCK_R=block_down, **kw
+        pool, meta, a, out, num_warps=num_warps_down, K=k, BLOCK_R=block_down, **kw
     )
     return out
 
@@ -670,11 +676,149 @@ def _paged_gqa_decode_int8_kernel(
     tl.store(out_ptr + hq * D + d, out)
 
 
-def paged_gqa_decode_int8(q, pool_l, slots, n_pages_t, in_p_t, scale, hk, page_size, v_off, ks_off, vs_off, block_t=64):
-    """CUDA-graph-safe Paged INT8 GQA decode attention over flat 1-DMA `pool_l` [gpu_pages, PAGE_BYTES] uint8."""
+@triton.jit
+def _paged_gqa_reduce_kernel(
+    part_acc_ptr,
+    part_m_ptr,
+    part_l_ptr,
+    out_ptr,
+    D: tl.constexpr,
+    NUM_SPLITS: tl.constexpr,
+):
+    """FlashDecoding split-KV reduction across NUM_SPLITS partial results per query head."""
+    hq = tl.program_id(0)
+    sp = tl.arange(0, NUM_SPLITS)
+    d = tl.arange(0, D)
+    ms = tl.load(part_m_ptr + hq * NUM_SPLITS + sp)
+    ls = tl.load(part_l_ptr + hq * NUM_SPLITS + sp)
+    m_max = tl.max(ms, axis=0)
+    w = tl.where(ls > 0.0, tl.exp(ms - m_max), 0.0)
+    l_tot = tl.sum(w * ls, axis=0)
+    accs = tl.load(part_acc_ptr + (hq * NUM_SPLITS + sp[:, None]) * D + d[None, :])
+    out = tl.sum(w[:, None] * accs, axis=0) / tl.maximum(l_tot, 1.0e-9)
+    tl.store(out_ptr + hq * D + d, out)
+
+
+@triton.jit
+def _paged_gqa_decode_int8_split_kernel(
+    q_ptr,
+    pool_ptr,
+    slots_ptr,
+    n_pages_ptr,
+    in_p_ptr,
+    part_acc_ptr,
+    part_m_ptr,
+    part_l_ptr,
+    scale,
+    HK: tl.constexpr,
+    G: tl.constexpr,
+    PAGE_SIZE: tl.constexpr,
+    D: tl.constexpr,
+    BLOCK_T: tl.constexpr,
+    PAGE_BYTES: tl.constexpr,
+    V_OFF: tl.constexpr,
+    KS_OFF: tl.constexpr,
+    VS_OFF: tl.constexpr,
+    NUM_SPLITS: tl.constexpr,
+):
+    hk = tl.program_id(0)
+    g = tl.program_id(1)
+    sp = tl.program_id(2)
+    hq = hk * G + g
+    n_pages = tl.load(n_pages_ptr).to(tl.int32)
+    pps = (n_pages + NUM_SPLITS - 1) // NUM_SPLITS
+    p_start = sp * pps
+    p_end = tl.minimum(p_start + pps, n_pages)
+
+    d = tl.arange(0, D)
+    acc_off = (hq * NUM_SPLITS + sp) * D
+    ml_off = hq * NUM_SPLITS + sp
+
+    if p_start >= n_pages:
+        tl.store(part_m_ptr + ml_off, -1.0e9)
+        tl.store(part_l_ptr + ml_off, 0.0)
+        tl.store(part_acc_ptr + acc_off + d, tl.zeros([D], dtype=tl.float32))
+        return
+
+    q = tl.load(q_ptr + hq * D + d).to(tl.float32) * scale
+    tail_len = tl.load(in_p_ptr).to(tl.int32) + 1
+
+    m_i = -1.0e9
+    l_i = 0.0
+    acc = tl.zeros([D], dtype=tl.float32)
+
+    HEAD_KV_STRIDE: tl.constexpr = PAGE_SIZE * D
+    HEAD_SC_STRIDE: tl.constexpr = PAGE_SIZE
+    SUB_BLOCKS: tl.constexpr = PAGE_SIZE // BLOCK_T
+
+    for pi in range(p_start, p_end):
+        slot = tl.load(slots_ptr + pi).to(tl.int64)
+        valid_len = tl.where(pi == n_pages - 1, tail_len, PAGE_SIZE)
+        page_base = pool_ptr + slot * PAGE_BYTES
+        k_base = page_base.to(tl.pointer_type(tl.int8)) + hk.to(tl.int64) * HEAD_KV_STRIDE
+        v_base = (page_base + V_OFF).to(tl.pointer_type(tl.int8)) + hk.to(tl.int64) * HEAD_KV_STRIDE
+        ks_base = (page_base + KS_OFF).to(tl.pointer_type(tl.float16)) + hk.to(tl.int64) * HEAD_SC_STRIDE
+        vs_base = (page_base + VS_OFF).to(tl.pointer_type(tl.float16)) + hk.to(tl.int64) * HEAD_SC_STRIDE
+        for sb in range(SUB_BLOCKS):
+            t0 = sb * BLOCK_T
+            offs_t = t0 + tl.arange(0, BLOCK_T)
+            tmask = offs_t < valid_len
+            kv_off = offs_t[:, None].to(tl.int64) * D + d[None, :]
+            k = tl.load(k_base + kv_off, mask=tmask[:, None], other=0).to(tl.float32)
+            ks = tl.load(ks_base + offs_t, mask=tmask, other=0.0).to(tl.float32)
+            qk = tl.sum(k * q[None, :], axis=1) * ks
+            qk = tl.where(tmask, qk, -1.0e9)
+            m_new = tl.maximum(m_i, tl.max(qk, axis=0))
+            alpha = tl.exp(m_i - m_new)
+            p = tl.where(tmask, tl.exp(qk - m_new), 0.0)
+            l_i = l_i * alpha + tl.sum(p, axis=0)
+            v = tl.load(v_base + kv_off, mask=tmask[:, None], other=0).to(tl.float32)
+            vs = tl.load(vs_base + offs_t, mask=tmask, other=0.0).to(tl.float32)
+            acc = acc * alpha + tl.sum((p * vs)[:, None] * v, axis=0)
+            m_i = m_new
+
+    tl.store(part_m_ptr + ml_off, m_i)
+    tl.store(part_l_ptr + ml_off, l_i)
+    tl.store(part_acc_ptr + acc_off + d, acc)
+
+
+def paged_gqa_decode_int8(
+    q, pool_l, slots, n_pages_t, in_p_t, scale, hk, page_size, v_off, ks_off, vs_off, block_t=64, num_splits=None
+):
+    """CUDA-graph-safe Split-KV FlashDecoding Paged INT8 GQA attention over flat 1-DMA `pool_l`."""
     Hq, D = q.shape[1], q.shape[3]
     G = Hq // hk
     out = torch.empty((1, Hq, 1, D), dtype=q.dtype, device=q.device)
+    if num_splits is None:
+        num_splits = 16 if q.is_cuda else 1
+    if num_splits > 1:
+        part_acc = torch.empty((Hq, num_splits, D), dtype=torch.float32, device=q.device)
+        part_m = torch.empty((Hq, num_splits), dtype=torch.float32, device=q.device)
+        part_l = torch.empty((Hq, num_splits), dtype=torch.float32, device=q.device)
+        _paged_gqa_decode_int8_split_kernel[(hk, G, num_splits)](
+            q.contiguous(),
+            pool_l,
+            slots,
+            n_pages_t,
+            in_p_t,
+            part_acc,
+            part_m,
+            part_l,
+            float(scale),
+            HK=hk,
+            G=G,
+            PAGE_SIZE=page_size,
+            D=D,
+            BLOCK_T=min(block_t, page_size),
+            PAGE_BYTES=pool_l.shape[1],
+            V_OFF=v_off,
+            KS_OFF=ks_off,
+            VS_OFF=vs_off,
+            NUM_SPLITS=num_splits,
+            num_warps=4,
+        )
+        _paged_gqa_reduce_kernel[(Hq,)](part_acc, part_m, part_l, out, D=D, NUM_SPLITS=num_splits, num_warps=2)
+        return out
     _paged_gqa_decode_int8_kernel[(hk, G)](
         q.contiguous(),
         pool_l,
@@ -875,11 +1019,215 @@ def _paged_gqa_decode_int4_kernel(
     tl.store(out_ptr + hq * D + HALF_D + dh, out_hi)
 
 
-def paged_gqa_decode_int4(q, pool_l, slots, n_pages_t, in_p_t, scale, hk, page_size, v_off, ks_off, vs_off, block_t=64):
-    """CUDA-graph-safe FOSCAR Affine-Folded Paged INT4 GQA decode attention."""
+@triton.jit
+def _rope_bdr_decode_kernel(
+    q_ptr,
+    k_ptr,
+    cos_ptr,
+    sin_ptr,
+    h_ptr,
+    qo_ptr,
+    ko_ptr,
+    HQ: tl.constexpr,
+    HK: tl.constexpr,
+    HQ_BLKS: tl.constexpr,
+    D: tl.constexpr,
+    HALF: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+):
+    """Fused 1-token RoPE + orthogonal Hadamard BDR rotation for Q and K in a single Tensor-Core kernel."""
+    pid = tl.program_id(0)
+    dh = tl.arange(0, HALF)
+    d = tl.arange(0, D)
+    c0 = tl.load(cos_ptr + dh).to(tl.float32)
+    c1 = tl.load(cos_ptr + HALF + dh).to(tl.float32)
+    s0 = tl.load(sin_ptr + dh).to(tl.float32)
+    s1 = tl.load(sin_ptr + HALF + dh).to(tl.float32)
+    h_lo = tl.load(h_ptr + dh[:, None] * D + d[None, :]).to(tl.bfloat16)
+    h_hi = tl.load(h_ptr + (HALF + dh)[:, None] * D + d[None, :]).to(tl.bfloat16)
+    if pid < HQ_BLKS:
+        rows = pid * BLOCK_H + tl.arange(0, BLOCK_H)
+        rmask = rows < HQ
+        in_p = q_ptr
+        out_p = qo_ptr
+    else:
+        rows = (pid - HQ_BLKS) * BLOCK_H + tl.arange(0, BLOCK_H)
+        rmask = rows < HK
+        in_p = k_ptr
+        out_p = ko_ptr
+    x0 = tl.load(in_p + rows[:, None] * D + dh[None, :], mask=rmask[:, None], other=0.0).to(tl.float32)
+    x1 = tl.load(in_p + rows[:, None] * D + HALF + dh[None, :], mask=rmask[:, None], other=0.0).to(tl.float32)
+    r0 = (x0 * c0[None, :] - x1 * s0[None, :]).to(tl.bfloat16)
+    r1 = (x1 * c1[None, :] + x0 * s1[None, :]).to(tl.bfloat16)
+    out = tl.dot(r0, h_lo) + tl.dot(r1, h_hi)
+    tl.store(out_p + rows[:, None] * D + d[None, :], out.to(tl.bfloat16), mask=rmask[:, None])
+
+
+def rope_bdr_decode(q, k, cos, sin, h_rot):
+    """Fused RoPE + Hadamard rotation on 1-token decode q [1,Hq,1,D], k [1,Hk,1,D]."""
+    Hq, Hk, D = q.shape[1], k.shape[1], q.shape[3]
+    if not q.is_cuda or D < 32 or q.dtype != torch.bfloat16:
+        qr, kr = rope_decode(q, k, cos, sin)
+        h = h_rot.to(dtype=qr.dtype)
+        return torch.matmul(qr, h), torch.matmul(kr, h)
+    qo = torch.empty_like(q)
+    ko = torch.empty_like(k)
+    hq_blks = triton.cdiv(Hq, 16)
+    hk_blks = triton.cdiv(Hk, 16)
+    _rope_bdr_decode_kernel[(hq_blks + hk_blks,)](
+        q.contiguous(),
+        k.contiguous(),
+        cos.contiguous(),
+        sin.contiguous(),
+        h_rot.contiguous(),
+        qo,
+        ko,
+        HQ=Hq,
+        HK=Hk,
+        HQ_BLKS=hq_blks,
+        D=D,
+        HALF=D // 2,
+        BLOCK_H=16,
+        num_warps=4,
+    )
+    return qo, ko
+
+
+@triton.jit
+def _paged_gqa_decode_int4_split_kernel(
+    q_ptr,
+    pool_ptr,
+    slots_ptr,
+    n_pages_ptr,
+    in_p_ptr,
+    part_acc_ptr,
+    part_m_ptr,
+    part_l_ptr,
+    scale,
+    HK: tl.constexpr,
+    G: tl.constexpr,
+    PAGE_SIZE: tl.constexpr,
+    D: tl.constexpr,
+    HALF_D: tl.constexpr,
+    BLOCK_T: tl.constexpr,
+    PAGE_BYTES: tl.constexpr,
+    V_OFF: tl.constexpr,
+    KS_OFF: tl.constexpr,
+    VS_OFF: tl.constexpr,
+    NUM_SPLITS: tl.constexpr,
+):
+    """Split-KV FlashDecoding + FOSCAR Affine-Folded Paged INT4 GQA decode attention."""
+    hk = tl.program_id(0)
+    g = tl.program_id(1)
+    sp = tl.program_id(2)
+    hq = hk * G + g
+    n_pages = tl.load(n_pages_ptr).to(tl.int32)
+    pps = (n_pages + NUM_SPLITS - 1) // NUM_SPLITS
+    p_start = sp * pps
+    p_end = tl.minimum(p_start + pps, n_pages)
+
+    dh = tl.arange(0, HALF_D)
+    acc_off = (hq * NUM_SPLITS + sp) * D
+    ml_off = hq * NUM_SPLITS + sp
+
+    if p_start >= n_pages:
+        tl.store(part_m_ptr + ml_off, -1.0e9)
+        tl.store(part_l_ptr + ml_off, 0.0)
+        tl.store(part_acc_ptr + acc_off + dh, tl.zeros([HALF_D], dtype=tl.float32))
+        tl.store(part_acc_ptr + acc_off + HALF_D + dh, tl.zeros([HALF_D], dtype=tl.float32))
+        return
+
+    q_lo = tl.load(q_ptr + hq * D + dh).to(tl.float32) * scale
+    q_hi = tl.load(q_ptr + hq * D + HALF_D + dh).to(tl.float32) * scale
+    q_off_sum = 8.0 * (tl.sum(q_lo, axis=0) + tl.sum(q_hi, axis=0))
+    tail_len = tl.load(in_p_ptr).to(tl.int32) + 1
+
+    m_i = -1.0e9
+    l_i = 0.0
+    p_vs_sum = 0.0
+    acc_lo = tl.zeros([HALF_D], dtype=tl.float32)
+    acc_hi = tl.zeros([HALF_D], dtype=tl.float32)
+
+    HEAD_KV_STRIDE: tl.constexpr = PAGE_SIZE * HALF_D
+    HEAD_SC_STRIDE: tl.constexpr = PAGE_SIZE
+    SUB_BLOCKS: tl.constexpr = PAGE_SIZE // BLOCK_T
+
+    for pi in range(p_start, p_end):
+        slot = tl.load(slots_ptr + pi).to(tl.int64)
+        valid_len = tl.where(pi == n_pages - 1, tail_len, PAGE_SIZE)
+        page_base = pool_ptr + slot * PAGE_BYTES
+        k_base = page_base + hk.to(tl.int64) * HEAD_KV_STRIDE
+        v_base = (page_base + V_OFF) + hk.to(tl.int64) * HEAD_KV_STRIDE
+        ks_base = (page_base + KS_OFF).to(tl.pointer_type(tl.float16)) + hk.to(tl.int64) * HEAD_SC_STRIDE
+        vs_base = (page_base + VS_OFF).to(tl.pointer_type(tl.float16)) + hk.to(tl.int64) * HEAD_SC_STRIDE
+        for sb in range(SUB_BLOCKS):
+            t0 = sb * BLOCK_T
+            offs_t = t0 + tl.arange(0, BLOCK_T)
+            tmask = offs_t < valid_len
+            kv_off = offs_t[:, None].to(tl.int64) * HALF_D + dh[None, :]
+            kb = tl.load(k_base + kv_off, mask=tmask[:, None], other=0)
+            ks = tl.load(ks_base + offs_t, mask=tmask, other=0.0).to(tl.float32)
+            k_lo = (kb & 0x0F).to(tl.float32)
+            k_hi = (kb >> 4).to(tl.float32)
+            qk = (tl.sum(k_lo * q_lo[None, :] + k_hi * q_hi[None, :], axis=1) - q_off_sum) * ks
+            qk = tl.where(tmask, qk, -1.0e9)
+            m_new = tl.maximum(m_i, tl.max(qk, axis=0))
+            alpha = tl.exp(m_i - m_new)
+            p = tl.where(tmask, tl.exp(qk - m_new), 0.0)
+            l_i = l_i * alpha + tl.sum(p, axis=0)
+
+            vb = tl.load(v_base + kv_off, mask=tmask[:, None], other=0)
+            vs = tl.load(vs_base + offs_t, mask=tmask, other=0.0).to(tl.float32)
+            p_vs = p * vs
+            p_vs_sum = p_vs_sum * alpha + tl.sum(p_vs, axis=0)
+            acc_lo = acc_lo * alpha + tl.sum(p_vs[:, None] * (vb & 0x0F).to(tl.float32), axis=0)
+            acc_hi = acc_hi * alpha + tl.sum(p_vs[:, None] * (vb >> 4).to(tl.float32), axis=0)
+            m_i = m_new
+
+    tl.store(part_m_ptr + ml_off, m_i)
+    tl.store(part_l_ptr + ml_off, l_i)
+    tl.store(part_acc_ptr + acc_off + dh, acc_lo - 8.0 * p_vs_sum)
+    tl.store(part_acc_ptr + acc_off + HALF_D + dh, acc_hi - 8.0 * p_vs_sum)
+
+
+def paged_gqa_decode_int4(
+    q, pool_l, slots, n_pages_t, in_p_t, scale, hk, page_size, v_off, ks_off, vs_off, block_t=64, num_splits=None
+):
+    """CUDA-graph-safe Split-KV FlashDecoding + FOSCAR Affine-Folded Paged INT4 GQA decode attention."""
     Hq, D = q.shape[1], q.shape[3]
     G = Hq // hk
     out = torch.empty((1, Hq, 1, D), dtype=q.dtype, device=q.device)
+    if num_splits is None:
+        num_splits = 16 if q.is_cuda else 1
+    if num_splits > 1:
+        part_acc = torch.empty((Hq, num_splits, D), dtype=torch.float32, device=q.device)
+        part_m = torch.empty((Hq, num_splits), dtype=torch.float32, device=q.device)
+        part_l = torch.empty((Hq, num_splits), dtype=torch.float32, device=q.device)
+        _paged_gqa_decode_int4_split_kernel[(hk, G, num_splits)](
+            q.contiguous(),
+            pool_l,
+            slots,
+            n_pages_t,
+            in_p_t,
+            part_acc,
+            part_m,
+            part_l,
+            float(scale),
+            HK=hk,
+            G=G,
+            PAGE_SIZE=page_size,
+            D=D,
+            HALF_D=D // 2,
+            BLOCK_T=min(block_t, page_size),
+            PAGE_BYTES=pool_l.shape[1],
+            V_OFF=v_off,
+            KS_OFF=ks_off,
+            VS_OFF=vs_off,
+            NUM_SPLITS=num_splits,
+            num_warps=4,
+        )
+        _paged_gqa_reduce_kernel[(Hq,)](part_acc, part_m, part_l, out, D=D, NUM_SPLITS=num_splits, num_warps=2)
+        return out
     _paged_gqa_decode_int4_kernel[(hk, G)](
         q.contiguous(),
         pool_l,
@@ -932,12 +1280,123 @@ def _int8_gemv_kernel(
     tl.store(out_ptr + rows, acc * sc, mask=rmask)
 
 
-def int8_gemv(x, w_q, scale, block_n=16, block_k=128):
+def int8_gemv(x, w_q, scale, block_n=16, block_k=None, num_warps=None):
     """x: [K] bf16/fp16/fp32; w_q: [N, K] int8; scale: [N] fp16 -> [N] in x.dtype."""
     N, K = w_q.shape
+    if block_k is None:
+        if (K >= 4096 or N >= 65536) and K % 512 == 0:
+            block_k = 512
+        else:
+            block_k = 128
+    if num_warps is None:
+        num_warps = 8 if (block_k >= 512 and N <= 4096) else 4
     assert K % block_k == 0, f"K={K} must be divisible by {block_k}"
     out = torch.empty((N,), dtype=x.dtype, device=x.device)
     _int8_gemv_kernel[(triton.cdiv(N, block_n),)](
-        x.contiguous(), w_q, scale, out, N, K=K, BLOCK_N=block_n, BLOCK_K=block_k, num_warps=4
+        x.contiguous(), w_q, scale, out, N, K=K, BLOCK_N=block_n, BLOCK_K=block_k, num_warps=num_warps
     )
     return out
+
+
+# ---------------------------------------------------------------------------------------------
+# Zero-Sync GPU-Side MoE Router + Indirection Table + CAM-Sub/CAM-Skip (Single-Graph 48L Decode)
+# Eliminates 48x per-layer GPU->CPU syncs: resolves hits, resident substitutions, and skips
+# entirely on GPU inside a single 48-layer CUDA graph, while logging true top-K for async refill.
+# ---------------------------------------------------------------------------------------------
+@triton.jit
+def _gpu_cam_route_kernel(
+    logits_ptr,
+    slot_row_ptr,
+    meta_out_ptr,
+    trace_out_ptr,
+    E: tl.constexpr,
+    E_PAD: tl.constexpr,
+    K: tl.constexpr,
+    NORM_TOPK: tl.constexpr,
+    SUB_RATIO: tl.constexpr,
+    MISS_SKIP: tl.constexpr,
+):
+    e = tl.arange(0, E_PAD)
+    emask = e < E
+    x = tl.load(logits_ptr + e, mask=emask, other=-1.0e9).to(tl.float32)
+    x = x - tl.max(x, axis=0)
+    ex = tl.where(emask, tl.exp(x), 0.0)
+    p = ex / tl.maximum(tl.sum(ex, axis=0), 1.0e-9)
+
+    sl = tl.load(slot_row_ptr + e, mask=emask, other=-1)  # int32: >=0 resident slot, -1 absent
+    res_p = tl.where(sl >= 0, p, -1.0)
+    p_work = p
+
+    raw_sum = 0.0
+    first_res_slot = -1
+    for j in range(K):
+        best_e = tl.argmax(p_work, axis=0)
+        best_p = tl.max(p_work, axis=0)
+        tl.store(trace_out_ptr + j, best_e.to(tl.int32))
+        raw_sum += best_p
+        best_sl = tl.sum(tl.where(e == best_e, sl, 0), axis=0)
+        if best_sl >= 0:
+            tl.store(meta_out_ptr + j, best_sl.to(tl.float32))
+            tl.store(meta_out_ptr + K + j, best_p)
+            if first_res_slot < 0:
+                first_res_slot = best_sl
+            res_p = tl.where(e == best_e, -1.0, res_p)
+        else:
+            tl.store(meta_out_ptr + j, -1.0)
+            tl.store(meta_out_ptr + K + j, best_p)
+        p_work = tl.where(e == best_e, -1.0, p_work)
+
+    if first_res_slot < 0:
+        fb_e = tl.argmax(res_p, axis=0)
+        first_res_slot = tl.sum(tl.where(e == fb_e, sl, 0), axis=0)
+    if first_res_slot < 0:
+        first_res_slot = 0
+
+    act_sum = 0.0
+    for j in range(K):
+        s_j = tl.load(meta_out_ptr + j)
+        w_j = tl.load(meta_out_ptr + K + j)
+        if s_j < 0.0:
+            bk_e = tl.argmax(res_p, axis=0)
+            bk_p = tl.max(res_p, axis=0)
+            norm_w = w_j / tl.maximum(raw_sum, 1.0e-9)
+            if (j > 0) and (MISS_SKIP > 0.0) and (bk_p < SUB_RATIO * w_j) and (norm_w < MISS_SKIP):
+                tl.store(meta_out_ptr + j, first_res_slot.to(tl.float32))
+                tl.store(meta_out_ptr + K + j, 0.0)
+                w_j = 0.0
+            elif bk_p > 0.0:
+                bk_sl = tl.sum(tl.where(e == bk_e, sl, 0), axis=0)
+                tl.store(meta_out_ptr + j, bk_sl.to(tl.float32))
+                tl.store(meta_out_ptr + K + j, bk_p)
+                res_p = tl.where(e == bk_e, -1.0, res_p)
+                w_j = bk_p
+            else:
+                tl.store(meta_out_ptr + j, first_res_slot.to(tl.float32))
+                tl.store(meta_out_ptr + K + j, 0.0)
+                w_j = 0.0
+        act_sum += w_j
+
+    if NORM_TOPK:
+        inv_s = 1.0 / tl.maximum(act_sum, 1.0e-9)
+        for j in range(K):
+            w_j = tl.load(meta_out_ptr + K + j)
+            tl.store(meta_out_ptr + K + j, w_j * inv_s)
+
+
+def gpu_cam_route(logits, slot_row, meta_out, trace_out, k, norm_topk=True, sub_ratio=0.65, miss_skip=0.10):
+    """Fused GPU-side softmax + top-K + slot_table indirection + CAM-Sub/Skip in 1 launch."""
+    E = logits.numel()
+    E_PAD = triton.next_power_of_2(E)
+    _gpu_cam_route_kernel[(1,)](
+        logits.reshape(-1).contiguous(),
+        slot_row,
+        meta_out,
+        trace_out,
+        E=E,
+        E_PAD=E_PAD,
+        K=k,
+        NORM_TOPK=1 if norm_topk else 0,
+        SUB_RATIO=float(sub_ratio),
+        MISS_SKIP=float(miss_skip),
+        num_warps=2,
+    )

@@ -21,6 +21,7 @@ from .kernels import (
     kv_append_int8,
     paged_gqa_decode_int4,
     paged_gqa_decode_int8,
+    rope_bdr_decode,
     rope_decode,
 )
 
@@ -108,6 +109,7 @@ class SparsePagedKV:
         use_pin = pin and self.cuda
         self.kv_dim = self.D if self.kv_bits == 8 else (self.D // 2)
         self.H_rot = make_hadamard_bdr(self.D, device=self.dev, dtype=torch.bfloat16) if self.kv_bits == 4 else None
+        self.vo_folded = False
 
         # Flat 1-DMA byte offsets per page (SAW-INT4 halves KV storage & bandwidth!)
         kv_bytes = self.Hk * self.P * self.kv_dim
@@ -337,7 +339,8 @@ class SparsePagedKV:
         k_bh, v_bh = k[0], v[0]
         if self.kv_bits == 4:
             k_bh = apply_bdr(k_bh, self.H_rot)
-            v_bh = apply_bdr(v_bh, self.H_rot)
+            if not self.vo_folded:
+                v_bh = apply_bdr(v_bh, self.H_rot)
             kq, ks = quant_kv_int4(k_bh)
             vq, vs = quant_kv_int4(v_bh)
         else:
@@ -414,15 +417,24 @@ class SparsePagedKV:
             off += take
 
     @torch.no_grad()
-    def decode_attn(self, l: int, q: torch.Tensor, k_new: torch.Tensor, v_new: torch.Tensor, pos: int, scale: float):
+    def decode_attn(
+        self,
+        l: int,
+        q: torch.Tensor,
+        k_new: torch.Tensor,
+        v_new: torch.Tensor,
+        pos: int,
+        scale: float,
+        rotated_qk: bool = False,
+    ):
         """Standalone eager 1-token decode attention (SAW-INT4 + FOSCAR / INT8 + Kascade anchor reuse)."""
         P = self.P
         pid, in_p = pos // P, pos % P
         ctl = torch.tensor([0, pos, pid, in_p], dtype=torch.int64, device=self.dev)
         if self.kv_bits == 4:
-            q_in = apply_bdr(q, self.H_rot)
-            k_in = apply_bdr(k_new, self.H_rot)
-            v_in = apply_bdr(v_new, self.H_rot)
+            q_in = q if rotated_qk else apply_bdr(q, self.H_rot)
+            k_in = k_new if rotated_qk else apply_bdr(k_new, self.H_rot)
+            v_in = v_new if self.vo_folded else apply_bdr(v_new, self.H_rot)
             kv_append_int4(
                 k_in, v_in, self.gpu_pool[l], self.k_min[l], self.k_max[l], ctl, P, self.v_off, self.ks_off, self.vs_off
             )
@@ -459,7 +471,7 @@ class SparsePagedKV:
             self.ks_off,
             self.vs_off,
         )
-        if self.kv_bits == 4:
+        if self.kv_bits == 4 and not self.vo_folded:
             out = apply_bdr(out, self.H_rot)
         if in_p + 1 == P:
             self.flush_tail_page(l, pid)
@@ -570,6 +582,8 @@ class SparsePagedDecoder:
         rescore_every: int = 4,
         miss_skip_thresh: float = 0.0,
         sub_ratio: float = 0.0,
+        zero_sync: bool = False,
+        max_admit_per_tok: int = 16,
     ):
         self.model, self.rt, self.kv = model, rt, kv
         cfg = model.config
@@ -588,6 +602,8 @@ class SparsePagedDecoder:
         self.rescore_every = max(1, int(rescore_every))
         self.miss_skip_thresh = float(miss_skip_thresh)
         self.sub_ratio = float(sub_ratio)
+        self.zero_sync = bool(zero_sync)
+        self.max_admit_per_tok = int(max_admit_per_tok)
         self.cand_k = min(2 * self.k, self.E) if self.sub_ratio > 0 else self.k
         self.min_keep = max(1, self.k // 2)
         self.norm_topk = bool(getattr(self.layers[0].mlp, "norm_topk", True))
@@ -601,11 +617,22 @@ class SparsePagedDecoder:
         self.logits = torch.zeros(1, cfg.vocab_size, **d)
         row_len = 2 * self.cand_k + (self.k if self.prefetch else 0)
         self.row = torch.zeros(1, row_len, dtype=torch.float32, device=self.dev)
+        self.row_host = torch.zeros(1, row_len, dtype=torch.float32, pin_memory=self.cuda)
         self.meta_host = torch.zeros(2 * self.k, dtype=torch.float32, pin_memory=self.cuda)
         self.meta_dev = torch.zeros(2 * self.k, dtype=torch.float32, device=self.dev)
+        self.slot_table = torch.full((self.L, self.E), -1, dtype=torch.int32, device=self.dev)
+        self.slot_table_host = torch.full((self.L, self.E), -1, dtype=torch.int32, pin_memory=self.cuda)
+        self.trace_dev = torch.zeros((self.L, self.k), dtype=torch.int32, device=self.dev)
+        self.trace_host = torch.zeros((self.L, self.k), dtype=torch.int32, pin_memory=self.cuda)
         self._rot_dummy = torch.zeros((1, 1, self.H), **d)
 
-        self.graphs, self._key = None, None
+        if kv.kv_bits == 4:
+            from .int8_linear import fold_hadamard_vo
+
+            fold_hadamard_vo(model, kv.H_rot)
+            kv.vo_folded = True
+
+        self.graphs, self.full_graph, self._key = None, None, None
         self._steps_since_rescore = self.rescore_every  # force rescore on first decode token after prefill!
 
     def _rotary(self, positions: torch.Tensor):
@@ -684,7 +711,7 @@ class SparsePagedDecoder:
                 G = Hq // Hk
                 qc = q_att.contiguous()
                 k_cur = apply_bdr(k, self.kv.H_rot) if use_i4 else k
-                v_cur = apply_bdr(v, self.kv.H_rot) if use_i4 else v
+                v_cur = apply_bdr(v, self.kv.H_rot) if (use_i4 and not self.kv.vo_folded) else v
                 kp_c = torch.cat(ks_list, dim=1).unsqueeze(0)
                 vp_c = torch.cat(vs_list, dim=1).unsqueeze(0)
                 kp_e = kp_c.repeat_interleave(G, dim=1) if G > 1 else kp_c
@@ -698,7 +725,7 @@ class SparsePagedDecoder:
                 wa = torch.exp(lse_p - Mx).unsqueeze(-1)
                 wb = torch.exp(lse_s - Mx).unsqueeze(-1)
                 o = ((op_.float() * wa + os_.float() * wb) / (wa + wb)).to(q.dtype)
-                if use_i4:
+                if use_i4 and not self.kv.vo_folded:
                     o = apply_bdr(o, self.kv.H_rot)
             o = o.transpose(1, 2).reshape(1, T, Hq * D)
         if qkvo is not None:
@@ -951,16 +978,21 @@ class SparsePagedDecoder:
         at, blk = L.self_attn, L.mlp
         Hq, Hk, D, H, k, ck = self.Hq, self.Hk, self.D, self.H, self.k, self.cand_k
         xn = L.input_layernorm(h)
-        q = at.q_norm(at.q_proj(xn).view(1, 1, Hq, D)).transpose(1, 2)
-        kk = at.k_norm(at.k_proj(xn).view(1, 1, Hk, D)).transpose(1, 2)
-        v = at.v_proj(xn).view(1, 1, Hk, D).transpose(1, 2).contiguous()
+        if hasattr(at, "qkv_proj"):
+            qkv = at.qkv_proj(xn)
+            q_raw, k_raw, v_raw = qkv.split((Hq * D, Hk * D, Hk * D), dim=-1)
+            q = at.q_norm(q_raw.view(1, 1, Hq, D)).transpose(1, 2)
+            kk = at.k_norm(k_raw.view(1, 1, Hk, D)).transpose(1, 2)
+            v = v_raw.view(1, 1, Hk, D).transpose(1, 2).contiguous()
+        else:
+            q = at.q_norm(at.q_proj(xn).view(1, 1, Hq, D)).transpose(1, 2)
+            kk = at.k_norm(at.k_proj(xn).view(1, 1, Hk, D)).transpose(1, 2)
+            v = at.v_proj(xn).view(1, 1, Hk, D).transpose(1, 2).contiguous()
         cos, sin = self._rotary(self.ctl[1:2].view(1, 1))
-        q, kk = rope_decode(q, kk, cos, sin)
         scale = getattr(at, "scaling", D**-0.5)
         if kv.kv_bits == 4:
-            q_in = apply_bdr(q, kv.H_rot)
-            k_in = apply_bdr(kk, kv.H_rot)
-            v_in = apply_bdr(v, kv.H_rot)
+            q_in, k_in = rope_bdr_decode(q, kk, cos, sin, kv.H_rot)
+            v_in = v if kv.vo_folded else apply_bdr(v, kv.H_rot)
             kv_append_int4(
                 k_in, v_in, kv.gpu_pool[i], kv.k_min[i], kv.k_max[i], self.ctl, kv.P, kv.v_off, kv.ks_off, kv.vs_off
             )
@@ -977,8 +1009,10 @@ class SparsePagedDecoder:
                 kv.ks_off,
                 kv.vs_off,
             )
-            o = apply_bdr(o, kv.H_rot)
+            if not kv.vo_folded:
+                o = apply_bdr(o, kv.H_rot)
         else:
+            q, kk = rope_decode(q, kk, cos, sin)
             kv_append_int8(
                 kk, v, kv.gpu_pool[i], kv.k_min[i], kv.k_max[i], self.ctl, kv.P, kv.v_off, kv.ks_off, kv.vs_off
             )
@@ -1099,9 +1133,126 @@ class SparsePagedDecoder:
             pf_off = 2 * ck
             st["prefetched"] += cache.prefetch([nb + int(e) for e in set(row[pf_off : pf_off + k])], prot_slots)
 
+    def _sync_slot_table(self):
+        cache = self.rt.cache
+        arr = self.slot_table_host.numpy()
+        arr.fill(-1)
+        E = self.E
+        for key, slot in cache.core.key2slot.items():
+            arr[key // E, key % E] = slot
+        self.slot_table.copy_(self.slot_table_host, non_blocking=True)
+
+    def _full_token_body(self):
+        """Zero-Sync single-graph 48-layer SparsePaged decode body: 0 host syncs between layers!"""
+        from .kernels import gpu_cam_route
+
+        kv = self.kv
+        Hq, Hk, D, H, k = self.Hq, self.Hk, self.D, self.H, self.k
+        sub_r = self.sub_ratio if self.sub_ratio > 0.0 else 0.65
+        h = self.model.model.embed_tokens(self.ctl[0:1].view(1, 1))
+        cos, sin = self._rotary(self.ctl[1:2].view(1, 1))
+        for i, L in enumerate(self.layers):
+            at, blk = L.self_attn, L.mlp
+            xn = L.input_layernorm(h)
+            if hasattr(at, "qkv_proj"):
+                qkv = at.qkv_proj(xn)
+                q_raw, k_raw, v_raw = qkv.split((Hq * D, Hk * D, Hk * D), dim=-1)
+                q = at.q_norm(q_raw.view(1, 1, Hq, D)).transpose(1, 2)
+                kk = at.k_norm(k_raw.view(1, 1, Hk, D)).transpose(1, 2)
+                v = v_raw.view(1, 1, Hk, D).transpose(1, 2).contiguous()
+            else:
+                q = at.q_norm(at.q_proj(xn).view(1, 1, Hq, D)).transpose(1, 2)
+                kk = at.k_norm(at.k_proj(xn).view(1, 1, Hk, D)).transpose(1, 2)
+                v = at.v_proj(xn).view(1, 1, Hk, D).transpose(1, 2).contiguous()
+            scale = getattr(at, "scaling", D**-0.5)
+            if kv.kv_bits == 4:
+                q_in, k_in = rope_bdr_decode(q, kk, cos, sin, kv.H_rot)
+                v_in = v if kv.vo_folded else apply_bdr(v, kv.H_rot)
+                kv_append_int4(
+                    k_in, v_in, kv.gpu_pool[i], kv.k_min[i], kv.k_max[i], self.ctl, kv.P, kv.v_off, kv.ks_off, kv.vs_off
+                )
+                o = paged_gqa_decode_int4(
+                    q_in,
+                    kv.gpu_pool[i],
+                    kv.active_slots[i],
+                    kv.active_n[i : i + 1],
+                    self.ctl[3:4],
+                    scale,
+                    Hk,
+                    kv.P,
+                    kv.v_off,
+                    kv.ks_off,
+                    kv.vs_off,
+                )
+                if not kv.vo_folded:
+                    o = apply_bdr(o, kv.H_rot)
+            else:
+                q, kk = rope_decode(q, kk, cos, sin)
+                kv_append_int8(
+                    kk, v, kv.gpu_pool[i], kv.k_min[i], kv.k_max[i], self.ctl, kv.P, kv.v_off, kv.ks_off, kv.vs_off
+                )
+                o = paged_gqa_decode_int8(
+                    q,
+                    kv.gpu_pool[i],
+                    kv.active_slots[i],
+                    kv.active_n[i : i + 1],
+                    self.ctl[3:4],
+                    scale,
+                    Hk,
+                    kv.P,
+                    kv.v_off,
+                    kv.ks_off,
+                    kv.vs_off,
+                )
+            hm = h + at.o_proj(o.reshape(1, 1, Hq * D))
+            xn2 = L.post_attention_layernorm(hm)
+            r_logits = F.linear(xn2.view(1, H), blk.gate.weight)
+            gpu_cam_route(
+                r_logits,
+                self.slot_table[i],
+                self.meta_dev,
+                self.trace_dev[i],
+                k,
+                norm_topk=blk.norm_topk,
+                sub_ratio=sub_r,
+                miss_skip=self.miss_skip_thresh,
+            )
+            self.xn.copy_(xn2)
+            h = hm + self._moe(i)
+        self.logits.copy_(self.model.lm_head(self.model.model.norm(h)).view(1, -1))
+
+    @torch.no_grad()
+    def _post_token_refill(self):
+        cache = self.rt.cache
+        core = cache.core
+        self.trace_host.copy_(self.trace_dev)
+        tr = self.trace_host.numpy()
+        E, L = self.E, self.L
+        misses = []
+        hit_slots = []
+        hits = 0
+        for j in range(self.k):
+            for i in range(L):
+                key = i * E + int(tr[i, j])
+                s = core.lookup(key)
+                if s is not None:
+                    hits += 1
+                    hit_slots.append(s)
+                else:
+                    misses.append(key)
+        core.stats["hits"] += hits
+        core.stats["misses"] += len(misses)
+        core.stats["calls"] += L
+        self.rt.stats["layer_calls"] += L
+        self.rt.stats["gpu_experts"] += L * self.k
+        if misses and self.max_admit_per_tok > 0:
+            n_adm = cache.admit_async(misses[: self.max_admit_per_tok], hit_slots)
+            if n_adm > 0:
+                self._sync_slot_table()
+
     def _cache_key(self):
         c = self.rt.cache
-        return (c.gpu.data_ptr(), c.store.bits, self.prefetch, self.kv.gpu_pool.data_ptr())
+        return (c.gpu.data_ptr(), c.store.bits, self.prefetch, self.kv.gpu_pool.data_ptr(), self.zero_sync)
 
     @torch.no_grad()
     def capture(self):
@@ -1109,7 +1260,9 @@ class SparsePagedDecoder:
         row_len = 2 * self.cand_k + (self.k if self.prefetch else 0)
         if self.row.shape[1] != row_len:
             self.row = torch.zeros(1, row_len, dtype=torch.float32, device=self.dev)
+            self.row_host = torch.zeros(1, row_len, dtype=torch.float32, pin_memory=self.cuda)
         self.graphs = None
+        self.full_graph = None
         # Save tail slot 0 and last page's k_min/k_max so warm-up never corrupts loaded context
         wp_pid = self.kv.max_pages - 1
         saved_tail = self.kv.gpu_pool[:, 0].clone()
@@ -1128,14 +1281,19 @@ class SparsePagedDecoder:
         hn[: self.k] = range(self.k)
         hn[self.k :] = 1.0 / self.k
         self.meta_dev.copy_(self.meta_host)
+        if self.zero_sync:
+            self._sync_slot_table()
         torch.cuda.synchronize()
 
         s = torch.cuda.Stream()
         s.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(s):
             for _ in range(2):
-                for j in range(self.L + 1):
-                    self._seg(j)
+                if self.zero_sync:
+                    self._full_token_body()
+                else:
+                    for j in range(self.L + 1):
+                        self._seg(j)
         torch.cuda.current_stream().wait_stream(s)
         torch.cuda.synchronize()
 
@@ -1147,13 +1305,19 @@ class SparsePagedDecoder:
         self.kv.active_slots[:, 0].copy_(saved_s0)
 
         pool = torch.cuda.graph_pool_handle()
-        graphs = []
-        for j in range(self.L + 1):
+        if self.zero_sync:
             g = torch.cuda.CUDAGraph()
             with torch.cuda.graph(g, pool=pool):
-                self._seg(j)
-            graphs.append(g)
-        self.graphs, self._key = graphs, self._cache_key()
+                self._full_token_body()
+            self.full_graph, self._key = g, self._cache_key()
+        else:
+            graphs = []
+            for j in range(self.L + 1):
+                g = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(g, pool=pool):
+                    self._seg(j)
+                graphs.append(g)
+            self.graphs, self._key = graphs, self._cache_key()
         torch.cuda.synchronize()
 
     @torch.no_grad()
@@ -1171,12 +1335,23 @@ class SparsePagedDecoder:
         for i, L in enumerate(self.layers):
             at, blk = L.self_attn, L.mlp
             xn = L.input_layernorm(h)
-            q = at.q_norm(at.q_proj(xn).view(1, 1, Hq, D)).transpose(1, 2)
-            kk = at.k_norm(at.k_proj(xn).view(1, 1, Hk, D)).transpose(1, 2)
-            v = at.v_proj(xn).view(1, 1, Hk, D).transpose(1, 2).contiguous()
-            q, kk = rope_decode(q, kk, cos, sin)
+            if hasattr(at, "qkv_proj"):
+                qkv = at.qkv_proj(xn)
+                q_raw, k_raw, v_raw = qkv.split((Hq * D, Hk * D, Hk * D), dim=-1)
+                q = at.q_norm(q_raw.view(1, 1, Hq, D)).transpose(1, 2)
+                kk = at.k_norm(k_raw.view(1, 1, Hk, D)).transpose(1, 2)
+                v = v_raw.view(1, 1, Hk, D).transpose(1, 2).contiguous()
+            else:
+                q = at.q_norm(at.q_proj(xn).view(1, 1, Hq, D)).transpose(1, 2)
+                kk = at.k_norm(at.k_proj(xn).view(1, 1, Hk, D)).transpose(1, 2)
+                v = at.v_proj(xn).view(1, 1, Hk, D).transpose(1, 2).contiguous()
             scale = getattr(at, "scaling", D**-0.5)
-            o = self.kv.decode_attn(i, q, kk, v, pos, scale)
+            if self.kv.kv_bits == 4:
+                q, kk = rope_bdr_decode(q, kk, cos, sin, self.kv.H_rot)
+                o = self.kv.decode_attn(i, q, kk, v, pos, scale, rotated_qk=True)
+            else:
+                q, kk = rope_decode(q, kk, cos, sin)
+                o = self.kv.decode_attn(i, q, kk, v, pos, scale)
             hm = h + at.o_proj(o.reshape(1, 1, Hq * D))
             xn2 = L.post_attention_layernorm(hm)
             rw = F.softmax(F.linear(xn2.view(1, H), blk.gate.weight), dim=1, dtype=torch.float32)
@@ -1197,6 +1372,8 @@ class SparsePagedDecoder:
 
         self.kv.pos = pos + 1
         self._steps_since_rescore = 1
+        if self.zero_sync:
+            self._sync_slot_table()
         self.logits.copy_(self.model.lm_head(self.model.model.norm(h)).view(1, -1))
         return self.logits
 
@@ -1211,18 +1388,29 @@ class SparsePagedDecoder:
         if need_rescore or not self.use_graph:
             return self._next_rescore(token, pos)
 
-        if self.graphs is None or self._key != self._cache_key():
-            self.capture()
-
-        self.ctl[0:1].copy_(token.reshape(1))
-        self.ctl[1] = pos
-        self.ctl[2] = pid
-        self.ctl[3] = in_p
-
-        self.graphs[0].replay()
-        for i in range(self.L):
-            self._prepare_moe(i, self.row.cpu()[0].tolist())
-            self.graphs[i + 1].replay()
+        if self.zero_sync:
+            if self.full_graph is None or self._key != self._cache_key():
+                self.capture()
+            else:
+                self.rt.cache.sync_compute()
+            self.ctl[0:1].copy_(token.reshape(1))
+            self.ctl[1] = pos
+            self.ctl[2] = pid
+            self.ctl[3] = in_p
+            self.full_graph.replay()
+            self._post_token_refill()
+        else:
+            if self.graphs is None or self._key != self._cache_key():
+                self.capture()
+            self.ctl[0:1].copy_(token.reshape(1))
+            self.ctl[1] = pos
+            self.ctl[2] = pid
+            self.ctl[3] = in_p
+            self.graphs[0].replay()
+            for i in range(self.L):
+                self.row_host.copy_(self.row)
+                self._prepare_moe(i, self.row_host[0].tolist())
+                self.graphs[i + 1].replay()
 
         self.kv.stats["kv_calls"] += self.L
         if in_p + 1 == self.kv.P:
