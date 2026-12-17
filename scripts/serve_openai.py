@@ -525,6 +525,8 @@ async def chat_completions(request: Request):
                             }
                         )
                         out_ids = []
+                        emitted_idx = 0
+                        pending_txt = ""
                         shown = ""
                         buffering_tool = False
                         spec_k = int(STATE.get("spec_draft", 4))
@@ -562,30 +564,40 @@ async def chat_completions(request: Request):
                                         rep_penalty=rep_penalty,
                                         recent_ids=out_ids,
                                     )
-                            s = tok.decode(out_ids, skip_special_tokens=True)
-                            if "<tool_call>" in s or "<function=" in s:
+                            if buffering_tool:
+                                continue
+                            # O(1) incremental decode (avoids O(N^2) full-sequence decode on long replies)
+                            anchor = max(0, emitted_idx - 8)
+                            base_t = tok.decode(out_ids[anchor:emitted_idx], skip_special_tokens=True) if emitted_idx > anchor else ""
+                            full_t = tok.decode(out_ids[anchor:], skip_special_tokens=True)
+                            chunk_t = full_t[len(base_t) :] if full_t.startswith(base_t) else tok.decode(out_ids[emitted_idx:], skip_special_tokens=True)
+                            if chunk_t.endswith("\ufffd"):
+                                continue
+                            emitted_idx = len(out_ids)
+                            pending_txt += chunk_t
+                            if "<tool_call>" in pending_txt or "<function=" in pending_txt:
                                 buffering_tool = True
                                 continue
-                            if not buffering_tool and not s.endswith("\ufffd"):
-                                # Hold back partial "<tool_call>" or "<function=" prefix if present at the tail
-                                safe_end = len(s)
-                                for tag_tok in ("<tool_call>", "<function="):
-                                    for k in range(1, min(len(tag_tok), len(s)) + 1):
-                                        if tag_tok.startswith(s[-k:]):
-                                            safe_end = min(safe_end, len(s) - k)
-                                            break
-                                if safe_end > len(shown):
-                                    delta = s[len(shown) : safe_end]
-                                    shown = s[:safe_end]
-                                    q.put(
-                                        {
-                                            "id": req_id,
-                                            "object": "chat.completion.chunk",
-                                            "created": created,
-                                            "model": model_id,
-                                            "choices": [{"index": 0, "delta": {"content": delta}, "finish_reason": None}],
-                                        }
-                                    )
+                            # Hold back partial "<tool_call>" or "<function=" prefix if present at the tail
+                            safe_end = len(pending_txt)
+                            for tag_tok in ("<tool_call>", "<function="):
+                                for k in range(1, min(len(tag_tok), len(pending_txt)) + 1):
+                                    if tag_tok.startswith(pending_txt[-k:]):
+                                        safe_end = min(safe_end, len(pending_txt) - k)
+                                        break
+                            if safe_end > 0:
+                                delta = pending_txt[:safe_end]
+                                pending_txt = pending_txt[safe_end:]
+                                shown += delta
+                                q.put(
+                                    {
+                                        "id": req_id,
+                                        "object": "chat.completion.chunk",
+                                        "created": created,
+                                        "model": model_id,
+                                        "choices": [{"index": 0, "delta": {"content": delta}, "finish_reason": None}],
+                                    }
+                                )
                         torch.cuda.synchronize()
                     dt = max(time.perf_counter() - t0, 1e-6)
                     if not is_aux:

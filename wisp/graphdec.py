@@ -452,6 +452,8 @@ class GraphDecoder:
     def _post_token_refill(self):
         """1x/token async cache update + refill for missed experts logged during zero-sync graph."""
         cache = self.rt.cache
+        if cache.nslots >= self.L * self.E and len(cache.core.key2slot) >= self.L * self.E:
+            return
         core = cache.core
         self.trace_host.copy_(self.trace_dev)
         tr = self.trace_host.numpy()

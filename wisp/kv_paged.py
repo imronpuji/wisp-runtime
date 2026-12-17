@@ -1229,6 +1229,9 @@ class SparsePagedDecoder:
     @torch.no_grad()
     def _post_token_refill(self):
         cache = self.rt.cache
+        if cache.nslots >= self.L * self.E and len(cache.core.key2slot) >= self.L * self.E:
+            self._last_hit_rate = 1.0
+            return
         core = cache.core
         self.trace_host.copy_(self.trace_dev)
         tr = self.trace_host.numpy()
