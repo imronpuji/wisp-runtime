@@ -1,14 +1,13 @@
-# Production deployment for Qwen4-35B-A3B (57B total) on a single 24–80 GB GPU via WiSP Continuous Batching
+# Production multi-worker Qwen4-35B-A3B deployment behind WiSP Prefix-Aware Load Balancer (Router)
+# Each worker fits in 22.8 GiB VRAM (single 24 GB GPU per worker, or 2–3 workers on an 80 GB A100/H100).
 # Run with: docker compose -f deploy/docker-compose.qwen4.yml up -d --build
 services:
-  wisp-qwen4:
+  wisp-qwen4-0:
     build:
       context: ..
       dockerfile: Dockerfile
     image: wisp-runtime:qwen4
     restart: unless-stopped
-    ports:
-      - "8001:8001"
     environment:
       - WISP_MODEL=/data/Qwen4-35B-A3B-FP8
       - WISP_STORES=/data/stores
@@ -22,7 +21,7 @@ services:
         reservations:
           devices:
             - driver: nvidia
-              count: 1
+              device_ids: ["0"]
               capabilities: [gpu]
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8001/health"]
@@ -30,3 +29,46 @@ services:
       timeout: 5s
       retries: 5
       start_period: 180s
+
+  wisp-qwen4-1:
+    image: wisp-runtime:qwen4
+    restart: unless-stopped
+    environment:
+      - WISP_MODEL=/data/Qwen4-35B-A3B-FP8
+      - WISP_STORES=/data/stores
+      - WISP_MAX_BATCH=40
+      - WISP_KV_PAGES=1280
+      - WISP_PORT=8001
+    volumes:
+      - ${WISP_DATA_DIR:-/data}:/data
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ["1"]
+              capabilities: [gpu]
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8001/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 180s
+
+  wisp-router:
+    image: wisp-runtime:qwen4
+    restart: unless-stopped
+    command: >
+      python3 scripts/router.py
+      --workers http://wisp-qwen4-0:8001,http://wisp-qwen4-1:8001
+      --host 0.0.0.0 --port 8000 --spillover 0.5
+    ports:
+      - "8000:8000"
+    depends_on:
+      - wisp-qwen4-0
+      - wisp-qwen4-1
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 5

@@ -162,6 +162,8 @@ async def health():
         "workers_healthy": len(healthy),
         "total_active_users": sum(w.active_users for w in healthy),
         "total_capacity": sum(w.max_batch for w in healthy),
+        "prefix_cached_pages": sum(w.prefix_cached_pages for w in healthy),
+        "prefix_reuse_pct": round(sum(w.prefix_reuse_pct for w in healthy) / max(1, len(healthy)), 1),
         "routed_total": ROUTER.routed_total,
         "prefix_affinity_pct": round(ROUTER.prefix_affinity_hits / max(1, ROUTER.routed_total) * 100.0, 1),
         "workers": [
