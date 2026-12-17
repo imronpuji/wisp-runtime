@@ -22,7 +22,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from .int8_linear import Int8Linear
-from .kernels import moe_decode_q4_batched, moe_prefill_q4_grouped
+from .kernels import conv1d_silu_update4, moe_decode_q4_batched, moe_prefill_q4_grouped, static_gqa_decode_bf16
 from .store import ExpertStore
 
 
@@ -489,15 +489,18 @@ class WispQwen4GraphDecoder:
                 z = la.in_proj_z(h).reshape(1, 1, -1, la.head_v_dim)
                 b_g = la.in_proj_b(h)
                 a_g = la.in_proj_a(h)
-                # Fast in-place 4-tap depthwise conv1d update + silu (CUDA-graph safe!)
+                # Fused 1-launch Triton 4-tap depthwise conv1d + SiLU in-place update!
                 cb = self.conv_bufs[i]
-                cb[:, :, :-1].copy_(cb[:, :, 1:])
-                cb[:, :, -1].copy_(mixed[:, 0, :])
                 w_c = la.conv1d.weight.squeeze(1)
-                conv_out = (cb * w_c.unsqueeze(0)).sum(dim=-1)
-                if la.conv1d.bias is not None:
-                    conv_out = conv_out + la.conv1d.bias
-                mixed = F.silu(conv_out).unsqueeze(1)
+                if cb.shape[-1] == 4 and la.conv1d.bias is None:
+                    mixed = conv1d_silu_update4(cb, mixed, w_c)
+                else:
+                    cb[:, :, :-1].copy_(cb[:, :, 1:])
+                    cb[:, :, -1].copy_(mixed[:, 0, :])
+                    conv_out = (cb * w_c.unsqueeze(0)).sum(dim=-1)
+                    if la.conv1d.bias is not None:
+                        conv_out = conv_out + la.conv1d.bias
+                    mixed = F.silu(conv_out).unsqueeze(1)
                 q, k, v = torch.split(mixed, [la.key_dim, la.key_dim, la.value_dim], dim=-1)
                 q = q.reshape(1, 1, -1, la.head_k_dim)
                 k = k.reshape(1, 1, -1, la.head_k_dim)
@@ -521,9 +524,7 @@ class WispQwen4GraphDecoder:
                 q, k = apply_rotary_pos_emb(q, k, cos, sin)
                 self.k_bufs[i].index_copy_(2, self.pos_buf, k)
                 self.v_bufs[i].index_copy_(2, self.pos_buf, v)
-                o = F.scaled_dot_product_attention(
-                    q, self.k_bufs[i], self.v_bufs[i], attn_mask=self.attn_mask_buf, scale=at.scaling, enable_gqa=True
-                )
+                o = static_gqa_decode_bf16(q, self.k_bufs[i], self.v_bufs[i], self.pos_buf, at.scaling)
                 o = o.transpose(1, 2).reshape(1, 1, -1).contiguous() * torch.sigmoid(gate)
                 h = at.o_proj(o)
 

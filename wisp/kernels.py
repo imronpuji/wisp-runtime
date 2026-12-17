@@ -2609,3 +2609,135 @@ def moe_prefill_q4_grouped(pool, slot_row, sel, rw, x, n, H, I, E, group=128):
     out = torch.zeros((N, H), dtype=x.dtype, device=x.device)
     out.index_add_(0, sorted_tok, y_sorted.to(x.dtype))
     return out
+
+
+# ---------------------------------------------------------------------------------------------
+# Qwen4 Gated DeltaNet Fused 4-Tap Depthwise Conv1d + SiLU In-Place State Update (CUDA-Graph Safe)
+# Replaces 5 separate PyTorch ops (slice, copy, assign, mul-sum, silu) with 1 single Triton launch!
+# ---------------------------------------------------------------------------------------------
+@triton.jit
+def _conv1d_silu_update4_kernel(
+    state_ptr,
+    x_ptr,
+    w_ptr,
+    out_ptr,
+    C: tl.constexpr,
+    BLOCK_C: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    c = pid * BLOCK_C + tl.arange(0, BLOCK_C)
+    mask = c < C
+    c64 = c.to(tl.int64)
+    s0 = c64 * 4
+    # Shift state [s0, s1, s2, s3] -> [s1, s2, s3, x] in registers!
+    v1 = tl.load(state_ptr + s0 + 1, mask=mask, other=0.0).to(tl.float32)
+    v2 = tl.load(state_ptr + s0 + 2, mask=mask, other=0.0).to(tl.float32)
+    v3 = tl.load(state_ptr + s0 + 3, mask=mask, other=0.0).to(tl.float32)
+    vx = tl.load(x_ptr + c64, mask=mask, other=0.0).to(tl.float32)
+
+    tl.store(state_ptr + s0 + 0, v1, mask=mask)
+    tl.store(state_ptr + s0 + 1, v2, mask=mask)
+    tl.store(state_ptr + s0 + 2, v3, mask=mask)
+    tl.store(state_ptr + s0 + 3, vx, mask=mask)
+
+    w0 = tl.load(w_ptr + s0 + 0, mask=mask, other=0.0).to(tl.float32)
+    w1 = tl.load(w_ptr + s0 + 1, mask=mask, other=0.0).to(tl.float32)
+    w2 = tl.load(w_ptr + s0 + 2, mask=mask, other=0.0).to(tl.float32)
+    w3 = tl.load(w_ptr + s0 + 3, mask=mask, other=0.0).to(tl.float32)
+    acc = v1 * w0 + v2 * w1 + v3 * w2 + vx * w3
+    tl.store(out_ptr + c64, acc * tl.sigmoid(acc), mask=mask)
+
+
+def conv1d_silu_update4(state: torch.Tensor, x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    """In-place 4-tap depthwise conv1d + SiLU update: state [1, C, 4], x [1, 1, C], weight [C, 4] -> [1, 1, C]."""
+    C = state.shape[1]
+    out = torch.empty((1, 1, C), dtype=x.dtype, device=x.device)
+    _conv1d_silu_update4_kernel[(triton.cdiv(C, 256),)](
+        state.contiguous(), x.contiguous(), weight.contiguous(), out, C=C, BLOCK_C=256, num_warps=4
+    )
+    return out
+
+
+# ---------------------------------------------------------------------------------------------
+# Qwen4 Dynamic-Length Static-Cache BF16 GQA Decode (CUDA-Graph Safe, Split-KV FlashDecoding)
+# Loops ONLY 0..pos (read from GPU pos_ptr) instead of scanning all 8192 masked KV slots!
+# ---------------------------------------------------------------------------------------------
+@triton.jit
+def _static_gqa_decode_bf16_split_kernel(
+    q_ptr,
+    k_ptr,
+    v_ptr,
+    pos_ptr,
+    part_acc_ptr,
+    part_m_ptr,
+    part_l_ptr,
+    scale,
+    HK: tl.constexpr,
+    G: tl.constexpr,
+    MAX_SEQ: tl.constexpr,
+    D: tl.constexpr,
+    BLOCK_T: tl.constexpr,
+    NUM_SPLITS: tl.constexpr,
+):
+    hq = tl.program_id(0)
+    sp = tl.program_id(1)
+    hk = hq // G
+    seq_len = tl.load(pos_ptr).to(tl.int32) + 1
+    tps = (seq_len + NUM_SPLITS - 1) // NUM_SPLITS
+    t_start = sp * tps
+    t_end = tl.minimum(t_start + tps, seq_len)
+
+    d = tl.arange(0, D)
+    ml_off = hq * NUM_SPLITS + sp
+    if t_start >= seq_len:
+        tl.store(part_m_ptr + ml_off, -1.0e9)
+        tl.store(part_l_ptr + ml_off, 0.0)
+        tl.store(part_acc_ptr + ml_off * D + d, tl.zeros([D], dtype=tl.float32))
+        return
+
+    q = tl.load(q_ptr + hq.to(tl.int64) * D + d).to(tl.float32) * scale
+    k_base = k_ptr + hk.to(tl.int64) * MAX_SEQ * D
+    v_base = v_ptr + hk.to(tl.int64) * MAX_SEQ * D
+
+    m_i = -1.0e9
+    l_i = 0.0
+    acc = tl.zeros([D], dtype=tl.float32)
+    offs = tl.arange(0, BLOCK_T)
+
+    for t0 in range(t_start, t_end, BLOCK_T):
+        ts = t0 + offs
+        tmask = ts < t_end
+        kv_off = ts[:, None].to(tl.int64) * D + d[None, :]
+        k = tl.load(k_base + kv_off, mask=tmask[:, None], other=0.0).to(tl.float32)
+        qk = tl.sum(k * q[None, :], axis=1)
+        qk = tl.where(tmask, qk, -1.0e9)
+        m_new = tl.maximum(m_i, tl.max(qk, axis=0))
+        alpha = tl.exp(m_i - m_new)
+        p = tl.where(tmask, tl.exp(qk - m_new), 0.0)
+        l_i = l_i * alpha + tl.sum(p, axis=0)
+        v = tl.load(v_base + kv_off, mask=tmask[:, None], other=0.0).to(tl.float32)
+        acc = acc * alpha + tl.sum(p[:, None] * v, axis=0)
+        m_i = m_new
+
+    tl.store(part_m_ptr + ml_off, m_i)
+    tl.store(part_l_ptr + ml_off, l_i)
+    tl.store(part_acc_ptr + ml_off * D + d, acc)
+
+
+def static_gqa_decode_bf16(q: torch.Tensor, k_buf: torch.Tensor, v_buf: torch.Tensor, pos_buf: torch.Tensor, scale: float, num_splits: int = 16) -> torch.Tensor:
+    """CUDA-graph-safe dynamic-length FlashDecoding GQA on static BF16 cache:
+    q [1, Hq, 1, D], k_buf/v_buf [1, Hk, MAX_SEQ, D], pos_buf [1] int64 -> [1, Hq, 1, D].
+    """
+    _, Hq, _, D = q.shape
+    _, Hk, max_seq, _ = k_buf.shape
+    G = Hq // Hk
+    p_acc = torch.empty((Hq, num_splits, D), dtype=torch.float32, device=q.device)
+    p_m = torch.empty((Hq, num_splits), dtype=torch.float32, device=q.device)
+    p_l = torch.empty((Hq, num_splits), dtype=torch.float32, device=q.device)
+    out = torch.empty((1, Hq, 1, D), dtype=q.dtype, device=q.device)
+    _static_gqa_decode_bf16_split_kernel[(Hq, num_splits)](
+        q.contiguous(), k_buf, v_buf, pos_buf, p_acc, p_m, p_l,
+        float(scale), HK=Hk, G=G, MAX_SEQ=max_seq, D=D, BLOCK_T=32, NUM_SPLITS=num_splits, num_warps=4,
+    )
+    _paged_gqa_reduce_kernel[(Hq,)](p_acc, p_m, p_l, out, D=D, NUM_SPLITS=num_splits, num_warps=4)
+    return out
