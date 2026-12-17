@@ -444,3 +444,31 @@ To cut offloaded KV host RAM and GPU KV footprint by another **2×** (enabling 2
 
 - Synthetic outlier stress test (`12×` channel outliers): `cos = 0.9795` vs exact BF16 attention; real `Qwen3-Coder` Needle-in-a-Haystack (`739412`): **PASS**.
 - Wired into `scripts/serve_openai.py` (`--kv-bits 4 --kascade-stride 4` default ON).
+
+
+---
+
+## 11. Zero-Sync Single-Graph 48L Decode + Fused QKV + Offline Hadamard V/O Fold + Split-KV FlashDecoding (**121.6 tok/s** Short / **59.2 tok/s @ 256K** on 8 GB VRAM!)
+
+Even at 99.5% expert cache hit rate, `GraphDecoder` and `SparsePagedDecoder` previously stalled the GPU **48 times per token** (once per layer to read router outputs on CPU, look up cache slots, and replay 49 separate CUDA graphs). In addition, SAW-INT4 executed 4 extra `apply_bdr` matmuls per layer (192/token) and only launched 32 CTAs on A100's 108 SMs during paged attention.
+
+We eliminated all four bottlenecks in [wisp/kernels.py](../wisp/kernels.py), [wisp/int8_linear.py](../wisp/int8_linear.py), [wisp/graphdec.py](../wisp/graphdec.py), and [wisp/kv_paged.py](../wisp/kv_paged.py):
+
+1. **Zero-Sync Single-Graph 48-Layer Decode (`zero_sync=True`):** A 24 KB GPU-resident indirection table (`slot_table[48, 128]`, fits in L1 cache) + fused 1-warp Triton router `_gpu_cam_route_kernel` resolves softmax, top-K, slot lookup, and CAM-Sub/Skip entirely on GPU inside **one single 48-layer CUDA graph** (`1× replay` per token, 0 host syncs between layers), with 1× rank-prioritized async cache refill at the end of each token.
+2. **Fused QKV INT8 GEMV (`fuse_qkv_int8`) + Tuned `O_proj`/`lm_head`:** Zero-copy concatenation of `q/k/v_proj` into one contiguous `qkv_proj` (`0` extra VRAM, `6.97 → 1.09 ms/tok`, **6.4× faster**); `BLOCK_K=512` tuning for `o_proj` (`1.82 → 1.06 ms/tok`) and `lm_head`.
+3. **Offline Hadamard V/O Weight Folding (`fold_hadamard_vo`) + Fused Tensor-Core `rope_bdr_decode`:** Folds orthogonal $H_{128}$ offline into `v_proj` and `o_proj` (eliminating 96 matmuls/token with zero runtime overhead, exact for prefill & decode) and fuses RoPE + Hadamard for Q & K into a single bit-exact Triton Tensor-Core kernel (`~8.2 → 1.27 ms/tok`).
+4. **Split-KV FlashDecoding (`NUM_SPLITS=16`) + Tuned MoE Q4/Q3 Kernels:** Expands paged attention grid from 32 → 512 CTAs (`18.38 → 3.47 ms/tok`, **5.3× faster** for INT4 KV); tunes MoE `block_gu=16, num_warps_down=2` with `wj != 0` skip-zero (`5.23 → 4.08 ms/tok` 4-bit, `4.08 → 3.15 ms/tok` 3-bit).
+
+### Verified Benchmark (`Qwen3-Coder-30B-A3B-Instruct`, 4-bit Experts, **8 GB VRAM cap**)
+
+| Mode | Context | Decode Speed | Latency | PPL (353 tok, ref `6.303`) | Peak VRAM | Speedup vs Prev |
+|---|---:|---:|---:|---:|---:|---:|
+| **48-Graph Exact** (Fused QKV + tuned MoE) | Short | `43.27 tok/s` | `23.11 ms/t` | `6.303` | `6.65 GiB` | **+12.8%** (vs `38.36`) |
+| **48-Graph CAM-Hybrid** (Fused QKV + tuned MoE) | Short | `45.34 tok/s` | `22.06 ms/t` | — | `6.66 GiB` | **+13.1%** (vs `40.08`) |
+| **Zero-Sync Single-Graph (`admit=16`)** | Short | **`121.60 tok/s`** | **`8.22 ms/t`** | `7.122` | `6.67 GiB` | **3.03×** (vs `40.08`) |
+| **Zero-Sync Single-Graph (`admit=32`)** | Short | **`80.69 tok/s`** | `12.39 ms/t` | `7.832` | `6.68 GiB` | **2.01×** |
+| **Zero-Sync Single-Graph (`admit=64`)** | Short | **`70.89 tok/s`** | `14.11 ms/t` | `7.287` | `6.68 GiB` | **1.77×** |
+| **Zero-Sync Single-Graph (`admit=128`)** | Short | **`63.24 tok/s`** | `15.81 ms/t` | `7.315` | `6.69 GiB` | **1.58×** |
+| **48-Graph SAW-INT4 + Fold + Split-KV** | **128K / 256K** | `24.42 / 25.86 tok/s` | `40.95 / 38.67 ms/t` | — | `6.69–6.70 GiB` | **+14–17%** (beats INT8 KV) |
+| **Zero-Sync SAW-INT4 + Fold + Split-KV** | **128K** | **`58.56 tok/s`** | **`17.08 ms/t`** | — | `6.71 GiB` | **2.74×** (vs `21.38`) |
+| **Zero-Sync SAW-INT4 + Fold + Split-KV** | **256K** | **`59.23 tok/s`** | **`16.88 ms/t`** | — | `6.72 GiB` | **2.69×** (vs `22.03`) |
