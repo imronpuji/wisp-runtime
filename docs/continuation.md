@@ -472,3 +472,8 @@ We eliminated all four bottlenecks in [wisp/kernels.py](../wisp/kernels.py), [wi
 | **48-Graph SAW-INT4 + Fold + Split-KV** | **128K / 256K** | `24.42 / 25.86 tok/s` | `40.95 / 38.67 ms/t` | — | `6.69–6.70 GiB` | **+14–17%** (beats INT8 KV) |
 | **Zero-Sync SAW-INT4 + Fold + Split-KV** | **128K** | **`58.56 tok/s`** | **`17.08 ms/t`** | — | `6.71 GiB` | **2.74×** (vs `21.38`) |
 | **Zero-Sync SAW-INT4 + Fold + Split-KV** | **256K** | **`59.23 tok/s`** | **`16.88 ms/t`** | — | `6.72 GiB` | **2.69×** (vs `22.03`) |
+
+### Follow-Up: Vectorized `uint32` 4-Bit MoE Kernel + 24 GB 100%-Exact Zero-Sync (**103.0 tok/s** Live HTTP SSE!)
+- **Vectorized `uint32` 4-bit MoE (`_gate_up_u32_kernel` + `_down_sum_u32_kernel`):** Loads 8 nibbles per 32-bit word (`4.16 → 2.87 ms/tok`, **1.82× faster** than original `5.23 ms/tok`, `max_err = 6.1e-5` in bf16).
+- **100% VRAM Preload + Zero-Overhead Refill (`--vram-gb 24 --zero-sync --exact --kv-bits 8`):** Auto-preloads all 6,144 experts in ~1.2s, skips `_post_token_refill` when 100% resident, and combines with O(1) incremental SSE decode + official Qwen3-Coder sampling (`rep_penalty=1.05, top_p=0.8, top_k=20`) in `scripts/serve_openai.py` → **`103.0 tok/s` live HTTP SSE streaming** (512 tokens, 128K INT8 KV, **100% exact lossless routing**, 0 misses/skips/substitutions).
+- Added [scripts/gradio_chat.py](../scripts/gradio_chat.py) for interactive streaming chat with live `tok/s` & TTFT telemetry.
