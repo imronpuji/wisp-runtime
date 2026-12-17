@@ -716,6 +716,14 @@ def main():
         flush=True,
     )
     configure(rt, slots, "clock", "transfer", prefetch=(not a.zero_sync), vram_cap_gb=a.vram_gb)
+    if slots >= rt.store.L * rt.store.E:
+        t_pl = time.perf_counter()
+        rt.cache.ensure(list(range(rt.store.L * rt.store.E)))
+        torch.cuda.synchronize()
+        print(
+            f"[openai] preloaded 100% ({slots}) experts into VRAM in {time.perf_counter() - t_pl:.2f}s (0 PCIe misses!)",
+            flush=True,
+        )
     dec = SparsePagedDecoder(
         model,
         rt,
