@@ -27,6 +27,7 @@ import torch.nn.functional as F
 from .kernels import (
     batched_kv_append_int8,
     batched_paged_gqa_decode_int8,
+    cascade_paged_gqa_decode_int8,
     moe_decode_q4_batched,
 )
 
@@ -65,6 +66,7 @@ class SharedPagedKV:
         self.pad_page = 0
         self.free_pages = list(range(self.num_pages - 1, 0, -1))
         self.refcnt = [0] * self.num_pages
+        self.hit_count = [0] * self.num_pages  # SAECache (May 2026): reuse-weighted eviction protects hot tool prefixes!
         self.page_hash: dict[int, bytes] = {}
         self.hash_to_page: dict[bytes, int] = {}
         self.cached_lru: OrderedDict[int, None] = OrderedDict()
@@ -89,8 +91,17 @@ class SharedPagedKV:
             out.append(prev)
         return out
 
+    def peek_prefix_len(self, token_ids: list[int]) -> int:
+        """Fast read-only count of cached prefix pages (used by LPM scheduler)."""
+        n = 0
+        for h in self.hash_pages(token_ids):
+            if h not in self.hash_to_page:
+                break
+            n += 1
+        return n
+
     def match_prefix(self, token_ids: list[int]) -> tuple[list[int], list[bytes]]:
-        """Match longest cached page prefix; increments refcnt on matched physical pages."""
+        """Match longest cached page prefix; increments refcnt & SAECache hit_count on matched pages."""
         hashes = self.hash_pages(token_ids)
         matched = []
         for h in hashes:
@@ -100,6 +111,7 @@ class SharedPagedKV:
             if self.refcnt[p] == 0:
                 self.cached_lru.pop(p, None)
             self.refcnt[p] += 1
+            self.hit_count[p] += 1
             matched.append(p)
         return matched, hashes
 
@@ -126,12 +138,16 @@ class SharedPagedKV:
             self.refcnt[p] = 1
             out.append(p)
         while len(out) < n and self.cached_lru:
-            p, _ = self.cached_lru.popitem(last=False)
-            old_h = self.page_hash.pop(p, None)
+            # SAECache reuse-aware eviction: evict lowest-hit_count idle page (LRU tie-break),
+            # protecting high-reuse 40K shared system/tool prefixes from 1-shot burst eviction!
+            victim = min(self.cached_lru.keys(), key=lambda p: self.hit_count[p])
+            self.cached_lru.pop(victim)
+            old_h = self.page_hash.pop(victim, None)
             if old_h is not None:
                 self.hash_to_page.pop(old_h, None)
-            self.refcnt[p] = 1
-            out.append(p)
+            self.hit_count[victim] = 0
+            self.refcnt[victim] = 1
+            out.append(victim)
         return out
 
     def free(self, pages: list[int]):
@@ -283,11 +299,12 @@ class ContinuousBatchEngine:
         self._sync_slot_table()
 
         # Bucketed Single-Graph CUDA Graphs (vLLM / SGLang style) for zero Python dispatch overhead!
-        self.MAX_BT = 768  # up to 768 * 64 = 49,152 tokens/user inside CUDA graphs (supports 40K+!)
+        self.MAX_BT = 1024  # up to 1024 * 64 = 65,536 tokens/user inside CUDA graphs (supports 55K+!)
         self.buckets = sorted({b for b in (1, 2, 4, 5, 8, 10, 12, 16, 20, 24, 30, 32, 40) if b <= max_batch} | {max_batch})
         self.tok_buf = torch.zeros(max_batch, dtype=torch.long, device=self.dev)
         self.wpos_buf = torch.zeros(max_batch, dtype=torch.int32, device=self.dev)
         self.slen_buf = torch.ones(max_batch, dtype=torch.int32, device=self.dev)
+        self.n_pref_buf = torch.zeros(1, dtype=torch.int32, device=self.dev)
         self.bt_buf = torch.zeros((max_batch, self.MAX_BT), dtype=torch.int32, device=self.dev)
         self.logits_buf = torch.zeros((max_batch, cfg.vocab_size), dtype=self.dt, device=self.dev)
         self.tok_host = torch.zeros(max_batch, dtype=torch.long, pin_memory=True)
@@ -513,7 +530,12 @@ class ContinuousBatchEngine:
             q, kk = _apply_rope_batched(q, kk, cos, sin)
             batched_kv_append_int8(kk, v, kv.gpu_pool[i], bt, wpos_t, P, kv.v_off, kv.ks_off, kv.vs_off)
             scale = getattr(at, "scaling", D**-0.5)
-            o = batched_paged_gqa_decode_int8(q, kv.gpu_pool[i], bt, slen_t, scale, Hk, P, kv.v_off, kv.ks_off, kv.vs_off)
+            if B > 1:
+                o = cascade_paged_gqa_decode_int8(
+                    q, kv.gpu_pool[i], bt, slen_t, self.n_pref_buf, scale, Hk, P, kv.v_off, kv.ks_off, kv.vs_off
+                )
+            else:
+                o = batched_paged_gqa_decode_int8(q, kv.gpu_pool[i], bt, slen_t, scale, Hk, P, kv.v_off, kv.ks_off, kv.vs_off)
             hm = h + at.o_proj(o.reshape(B, Hq * D))
             xn2 = L.post_attention_layernorm(hm)
             rw = F.softmax(F.linear(xn2, blk.gate.weight), dim=-1, dtype=torch.float32)
@@ -535,6 +557,7 @@ class ContinuousBatchEngine:
         self.tok_buf[:Bb].zero_()
         self.wpos_buf[:Bb].zero_()
         self.slen_buf[:Bb].fill_(1)
+        self.n_pref_buf.zero_()
         self.bt_buf[:Bb].zero_()
         torch.cuda.synchronize()
         s = torch.cuda.Stream()
@@ -577,6 +600,22 @@ class ContinuousBatchEngine:
             return []
 
         max_bt = max(len(r.pages) for r in active)
+        # Detect longest shared prefix across all active requests for Hydragen / Cascade Tensor-Core Attention!
+        common_pref = 0
+        if B > 1:
+            min_full = min(len(r.pages) - 1 for r in active)
+            if min_full >= 4:
+                p0_pages = active[0].pages
+                while common_pref < min_full:
+                    pid0 = p0_pages[common_pref]
+                    if all(r.pages[common_pref] == pid0 for r in active[1:]):
+                        common_pref += 1
+                    else:
+                        break
+                if common_pref < 4:
+                    common_pref = 0
+        self.n_pref_buf.fill_(common_pref)
+
         if self._graph_pool is not None and max_bt <= self.MAX_BT:
             Bb = next(b for b in self.buckets if b >= B)
             g = self._get_or_capture_graph(Bb)
@@ -682,6 +721,14 @@ class ContinuousBatchEngine:
             if not self._running:
                 break
 
+            # LPM (Longest Prefix Match) + starvation-free scheduling (SGLang style):
+            # Prioritize requests with longest cached prefix first, unless a cold request has waited > 3s.
+            if len(pending) > 1:
+                now = time.perf_counter()
+                pending.sort(
+                    key=lambda r: (1 if (now - r.t_submit) > 3.0 else 0, self.kv.peek_prefix_len(r.prompt_ids)),
+                    reverse=True,
+                )
             # Admit pending requests up to max_batch (up to 8 per cycle for fast burst ramp-up)
             admitted = 0
             while pending and len(active) < self.max_batch and admitted < 8:
