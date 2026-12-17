@@ -30,6 +30,7 @@ from .kernels import (
     cascade_paged_gqa_decode_int8,
     cascade_prefix_attn_int8,
     moe_decode_q4_batched,
+    moe_prefill_q4_grouped,
 )
 
 
@@ -480,7 +481,15 @@ class ContinuousBatchEngine:
 
                 o = o.transpose(1, 2).reshape(1, Tc, Hq * D)
                 hm = h + at.o_proj(o)
-                if Tc >= 64:
+                if Tc >= 64 and c.store.bits == 4 and not c.decode_on_load and bool((self.slot_table[i] >= 0).all()):
+                    xn2 = L.post_attention_layernorm(hm).view(Tc, H)
+                    rw = F.softmax(F.linear(xn2, blk.gate.weight), dim=-1, dtype=torch.float32)
+                    rw, sel = torch.topk(rw, K, dim=-1)
+                    if blk.norm_topk:
+                        rw = rw / rw.sum(dim=-1, keepdim=True)
+                    y = moe_prefill_q4_grouped(c.gpu, self.slot_table[i], sel, rw, xn2, n, H, I, self.E, grp)
+                    h = hm + y.view(1, Tc, H)
+                elif Tc >= 64:
                     y = L.mlp(L.post_attention_layernorm(hm))
                     h = hm + (y[0] if isinstance(y, tuple) else y)
                 else:
@@ -519,6 +528,234 @@ class ContinuousBatchEngine:
             return True
         req.out_q.put(tok_id)
         return True
+
+    @torch.no_grad()
+    def _prefill_batch_warm(self, pending: list[BatchRequest], max_take: int) -> list[BatchRequest] | None:
+        """Sarathi-Serve / Cascade Batched Warm Suffix Prefill:
+        Groups up to `max_take` pending requests sharing the exact same cached prefix (or all 0K short prompts)
+        into ONE single 48-layer Tensor-Core forward pass (1x QKV, 1x cascade_prefix_attn_int8, 1x W4A16 MoE)!
+        """
+        if len(pending) < 2 or max_take < 2:
+            return None
+        P = self.kv.P
+        p0_len = self.kv.peek_prefix_len(pending[0].prompt_ids)
+        suf0 = len(pending[0].prompt_ids) - p0_len * P
+        if suf0 <= 0 or suf0 > 256:
+            return None
+
+        # Collect candidates with identical prefix length & short suffix (total <= 2048 tokens)
+        cand_idx = [0]
+        tot_suf = suf0
+        for idx in range(1, len(pending)):
+            if len(cand_idx) >= max_take:
+                break
+            r = pending[idx]
+            pl = self.kv.peek_prefix_len(r.prompt_ids)
+            if pl != p0_len:
+                continue
+            sl = len(r.prompt_ids) - pl * P
+            if sl <= 0 or sl > 256 or tot_suf + sl > 2048:
+                continue
+            cand_idx.append(idx)
+            tot_suf += sl
+        if len(cand_idx) < 2:
+            return None
+
+        # Lock prefix pages & allocate suffix pages for each matching candidate
+        admitted_idx: list[int] = []
+        admitted_reqs: list[BatchRequest] = []
+        all_hashes_list: list[list[bytes]] = []
+        base_matched: list[int] | None = None
+        for idx in cand_idx:
+            req = pending[idx]
+            matched_pages, all_hashes = self.kv.match_prefix(req.prompt_ids)
+            if base_matched is None:
+                base_matched = matched_pages
+            elif matched_pages != base_matched:
+                self.kv.free(matched_pages)
+                continue
+            new_toks = len(req.prompt_ids) - len(matched_pages) * P
+            n_new_pages = (new_toks + P - 1) // P
+            new_pages = self.kv.alloc(n_new_pages)
+            if new_pages is None:
+                self.kv.free(matched_pages)
+                break
+            req.pages = matched_pages + new_pages
+            req.rep_buf = torch.empty(128, dtype=torch.long, device=self.dev)
+            admitted_idx.append(idx)
+            admitted_reqs.append(req)
+            all_hashes_list.append(all_hashes)
+
+        if len(admitted_reqs) < 2:
+            # Rollback and let normal _prefill_one handle it
+            for req in admitted_reqs:
+                self.kv.free(req.pages)
+                req.pages = []
+            return None
+
+        # Remove admitted requests from pending (in reverse index order)
+        for idx in reversed(admitted_idx):
+            pending.pop(idx)
+
+        from transformers.models.qwen3_moe import modeling_qwen3_moe as m
+
+        M = len(admitted_reqs)
+        n_matched = len(base_matched)
+        reuse = n_matched * P
+        offsets = [0]
+        all_ids: list[int] = []
+        all_pos: list[int] = []
+        last_indices: list[int] = []
+        for req in admitted_reqs:
+            T = len(req.prompt_ids)
+            self.stats["prefix_reused_tokens"] += reuse
+            self.stats["prefix_total_prompt_tokens"] += T
+            suf = req.prompt_ids[reuse:]
+            all_ids.extend(suf)
+            all_pos.extend(range(reuse, T))
+            offsets.append(offsets[-1] + len(suf))
+            last_indices.append(offsets[-1] - 1)
+
+        T_tot = offsets[-1]
+        ids_t = torch.tensor(all_ids, dtype=torch.long, device=self.dev)
+        pos_t = torch.tensor(all_pos, dtype=torch.long, device=self.dev)[None]
+        h = self.model.model.embed_tokens(ids_t.view(1, T_tot))
+        cos, sin = self.model.model.rotary_emb(self._rot_dummy, pos_t)
+
+        Hq, Hk, D, H, K, I = self.Hq, self.Hk, self.D, self.H, self.k, self.I
+        G = Hq // Hk
+        c = self.rt.cache
+        n = c.store.n
+        grp = c.store.group
+        _flash = torch.ops.aten._scaled_dot_product_flash_attention
+        if n_matched > 0:
+            pref_pages_t = torch.tensor(base_matched, dtype=torch.int32, device=self.dev)
+            n_pref_t = torch.tensor([n_matched], dtype=torch.int32, device=self.dev)
+
+        for i, L in enumerate(self.layers):
+            at, blk = L.self_attn, L.mlp
+            xn = L.input_layernorm(h)
+            if hasattr(at, "qkv_proj"):
+                qkv = at.qkv_proj(xn)
+                qr, kr, vr = qkv.split((Hq * D, Hk * D, Hk * D), dim=-1)
+                q = at.q_norm(qr.view(1, T_tot, Hq, D)).transpose(1, 2)
+                kk = at.k_norm(kr.view(1, T_tot, Hk, D)).transpose(1, 2)
+                v = vr.view(1, T_tot, Hk, D).transpose(1, 2)
+            else:
+                q = at.q_norm(at.q_proj(xn).view(1, T_tot, Hq, D)).transpose(1, 2)
+                kk = at.k_norm(at.k_proj(xn).view(1, T_tot, Hk, D)).transpose(1, 2)
+                v = at.v_proj(xn).view(1, T_tot, Hk, D).transpose(1, 2)
+            q, kk = m.apply_rotary_pos_emb(q, kk, cos, sin)
+
+            for u, req in enumerate(admitted_reqs):
+                a0, a1 = offsets[u], offsets[u + 1]
+                self.kv.write_prefill_offset(i, kk[:, :, a0:a1, :], v[:, :, a0:a1, :], req.pages, reuse)
+
+            scale = getattr(at, "scaling", D**-0.5)
+            if n_matched > 0:
+                qc_all = q.contiguous()
+                if T_tot <= 64:
+                    o_acc_all, lse_acc_all = cascade_prefix_attn_int8(
+                        qc_all[0].transpose(0, 1),
+                        self.kv.gpu_pool[i],
+                        pref_pages_t,
+                        n_pref_t,
+                        scale,
+                        Hk,
+                        P,
+                        self.kv.v_off,
+                        self.kv.ks_off,
+                        self.kv.vs_off,
+                    )
+                else:
+                    # For T_tot > 64 (e.g. 10-40 users = 350-1400 queries), stream the shared prefix ONCE
+                    # through FlashAttention for ALL M users simultaneously instead of tiling 64 at a time!
+                    o_acc_all = None
+                    lse_acc_all = None
+                    slice_p = 256  # 16,384 tokens per slice
+                    for sp0 in range(0, n_matched, slice_p):
+                        kp, vp = self.kv.read_pages_bf16(i, base_matched[sp0 : sp0 + slice_p], self.dt)
+                        kpe = kp.repeat_interleave(G, dim=1) if G > 1 else kp
+                        vpe = vp.repeat_interleave(G, dim=1) if G > 1 else vp
+                        op_, lse_p, *_ = _flash(qc_all, kpe, vpe, 0.0, False, False, scale=scale)
+                        if o_acc_all is None:
+                            o_acc_all, lse_acc_all = op_.float(), lse_p
+                        else:
+                            mx = torch.maximum(lse_acc_all, lse_p)
+                            wa = torch.exp(lse_acc_all - mx)
+                            wb = torch.exp(lse_p - mx)
+                            o_acc_all = (o_acc_all * wa.unsqueeze(-1) + op_.float() * wb.unsqueeze(-1)) / (wa + wb).unsqueeze(-1)
+                            lse_acc_all = mx + torch.log(wa + wb)
+                o_parts = []
+                for u in range(M):
+                    a0, a1 = offsets[u], offsets[u + 1]
+                    qu = qc_all[:, :, a0:a1, :].contiguous()
+                    ku = kk[:, :, a0:a1, :].repeat_interleave(G, dim=1) if G > 1 else kk[:, :, a0:a1, :]
+                    vu = v[:, :, a0:a1, :].repeat_interleave(G, dim=1) if G > 1 else v[:, :, a0:a1, :]
+                    os_, lse_s, *_ = _flash(qu, ku.contiguous(), vu.contiguous(), 0.0, True, False, scale=scale)
+                    oa = o_acc_all[:, :, a0:a1, :]
+                    la = lse_acc_all[:, :, a0:a1]
+                    mx = torch.maximum(la, lse_s)
+                    wa = torch.exp(la - mx).unsqueeze(-1)
+                    wb = torch.exp(lse_s - mx).unsqueeze(-1)
+                    o_parts.append(((oa * wa + os_.float() * wb) / (wa + wb)).to(self.dt))
+                o = torch.cat(o_parts, dim=2)
+            else:
+                o_parts = [
+                    F.scaled_dot_product_attention(
+                        q[:, :, offsets[u] : offsets[u + 1], :],
+                        kk[:, :, offsets[u] : offsets[u + 1], :],
+                        v[:, :, offsets[u] : offsets[u + 1], :],
+                        is_causal=True,
+                        scale=scale,
+                        enable_gqa=True,
+                    )
+                    for u in range(M)
+                ]
+                o = torch.cat(o_parts, dim=2)
+
+            o = o.transpose(1, 2).reshape(1, T_tot, Hq * D)
+            hm = h + at.o_proj(o)
+            if c.store.bits == 4 and not c.decode_on_load and bool((self.slot_table[i] >= 0).all()):
+                xn2 = L.post_attention_layernorm(hm).view(T_tot, H)
+                rw = F.softmax(F.linear(xn2, blk.gate.weight), dim=-1, dtype=torch.float32)
+                rw, sel = torch.topk(rw, K, dim=-1)
+                if blk.norm_topk:
+                    rw = rw / rw.sum(dim=-1, keepdim=True)
+                if T_tot >= 64:
+                    y = moe_prefill_q4_grouped(c.gpu, self.slot_table[i], sel, rw, xn2, n, H, I, self.E, grp)
+                else:
+                    slots = self.slot_table[i].index_select(0, sel.reshape(-1)).view(T_tot, K)
+                    y = moe_decode_q4_batched(c.gpu, slots, rw, xn2, n, H, I, grp)
+                h = hm + y.view(1, T_tot, H)
+            else:
+                y = L.mlp(L.post_attention_layernorm(hm))
+                h = hm + (y[0] if isinstance(y, tuple) else y)
+
+        last_t = torch.tensor(last_indices, dtype=torch.long, device=self.dev)
+        logits_all = self.model.lm_head(self.model.model.norm(h[0].index_select(0, last_t)))  # [M, V]
+
+        started: list[BatchRequest] = []
+        for u, (req, all_hashes) in enumerate(zip(admitted_reqs, all_hashes_list, strict=True)):
+            self.kv.register_prefix_pages(req.pages, all_hashes, n_matched)
+            req.pos = len(req.prompt_ids)
+            tok_id = _sample_one(logits_all[u], req.temp, req.top_p, req.top_k, req.rep_penalty, req.rep_buf, 0)
+            req.next_tok = tok_id
+            req.rep_buf[0] = tok_id
+            req.rep_n = 1
+            req.generated = 1
+            self.stats["requests"] += 1
+            self.stats["tokens"] += 1
+            if tok_id in self.stop_ids or req.generated >= req.max_new:
+                if tok_id not in self.stop_ids:
+                    req.out_q.put(tok_id)
+                req.out_q.put(None)
+                self.kv.free(req.pages)
+                req.pages = []
+            else:
+                req.out_q.put(tok_id)
+                started.append(req)
+        return started
 
     @torch.no_grad()
     def _batched_forward_body(self, B: int, tok_t: torch.Tensor, wpos_t: torch.Tensor, slen_t: torch.Tensor, bt: torch.Tensor):
@@ -749,9 +986,16 @@ class ContinuousBatchEngine:
                     key=lambda r: (1 if (now - r.t_submit) > 3.0 else 0, self.kv.peek_prefix_len(r.prompt_ids)),
                     reverse=True,
                 )
-            # Admit pending requests up to max_batch (up to 16 warm / 4 cold per cycle)
+            # Admit pending requests up to max_batch:
+            # First try Batched Warm Suffix Prefill (all shared-prefix / short users in 1 GPU pass!)
             admitted = 0
-            while pending and len(active) < self.max_batch and admitted < 16:
+            while pending and len(active) < self.max_batch and admitted < 40:
+                if len(pending) >= 2:
+                    batched = self._prefill_batch_warm(pending, min(self.max_batch - len(active), 40 - admitted))
+                    if batched is not None:
+                        active.extend(batched)
+                        admitted += max(1, len(batched))
+                        continue
                 req = pending[0]
                 if not self._prefill_one(req):
                     break  # wait for KV pages

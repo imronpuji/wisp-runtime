@@ -2413,3 +2413,199 @@ def cascade_prefix_attn_int8(
         outs.append(o_i)
         lses.append(l_i)
     return torch.cat(outs, dim=2), torch.cat(lses, dim=2)
+
+
+# ---------------------------------------------------------------------------------------------
+# TritonMoE / MegaBlocks-style Fused W4A16 Tensor-Core Grouped GEMM for MoE Prefill
+# Replaces 128-expert BF16 dequant + 384 separate GEMM launches with 2 single-launch Tensor-Core
+# kernels (fused Gate+Up+SwiGLU + Down) with on-the-fly 4-bit dequantization in SRAM (0 BF16 alloc).
+# ---------------------------------------------------------------------------------------------
+@triton.jit
+def _moe_prefill_gu_q4_kernel(
+    pool_ptr,
+    slot_row_ptr,
+    x_ptr,
+    sorted_tok_ptr,
+    starts_ptr,
+    counts_ptr,
+    act_ptr,
+    NBYTES: tl.constexpr,
+    NCODE: tl.constexpr,
+    NG: tl.constexpr,
+    NHALF: tl.constexpr,
+    NGM: tl.constexpr,
+    H: tl.constexpr,
+    I: tl.constexpr,
+    GROUP: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    pid_n = tl.program_id(0)
+    e = tl.program_id(1)
+    pid_m = tl.program_id(2)
+
+    cnt = tl.load(counts_ptr + e).to(tl.int32)
+    m_off = pid_m * BLOCK_M
+    if m_off >= cnt:
+        return
+    slot = tl.load(slot_row_ptr + e).to(tl.int64)
+    if slot < 0:
+        return
+
+    start = tl.load(starts_ptr + e).to(tl.int32)
+    ms = m_off + tl.arange(0, BLOCK_M)
+    mmask = ms < cnt
+    pos_idx = (start + ms).to(tl.int64)
+    tok_idx = tl.load(sorted_tok_ptr + pos_idx, mask=mmask, other=0).to(tl.int64)
+
+    rows = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    rmask = rows < I
+    rows64 = rows.to(tl.int64)
+
+    HALF_G: tl.constexpr = GROUP // 2
+    ROW_B: tl.constexpr = H // 2
+    GPR: tl.constexpr = H // GROUP
+    j = tl.arange(0, HALF_G).to(tl.int64)
+
+    base = pool_ptr + slot * NBYTES
+    gate_b = base
+    up_b = base + NHALF
+    sc_ptr = (base + NCODE).to(tl.pointer_type(tl.float16))
+    mn_ptr = (base + NCODE + 2 * NG).to(tl.pointer_type(tl.float16))
+
+    acc_g = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
+    acc_u = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
+
+    for c in range(GPR):
+        k0 = c * GROUP
+        x_base = x_ptr + tok_idx[:, None] * H + k0
+        x_lo = tl.load(x_base + j[None, :] * 2, mask=mmask[:, None], other=0.0).to(tl.bfloat16)
+        x_hi = tl.load(x_base + j[None, :] * 2 + 1, mask=mmask[:, None], other=0.0).to(tl.bfloat16)
+
+        boff = rows64[:, None] * ROW_B + c * HALF_G + j[None, :]
+        g_idx = rows64 * GPR + c
+
+        bg = tl.load(gate_b + boff, mask=rmask[:, None], other=0)
+        scg = tl.load(sc_ptr + g_idx, mask=rmask, other=0.0).to(tl.bfloat16)[:, None]
+        mng = tl.load(mn_ptr + g_idx, mask=rmask, other=0.0).to(tl.bfloat16)[:, None]
+        wg_lo = (bg & 15).to(tl.bfloat16) * scg + mng
+        wg_hi = (bg >> 4).to(tl.bfloat16) * scg + mng
+        acc_g += tl.dot(x_lo, tl.trans(wg_lo)) + tl.dot(x_hi, tl.trans(wg_hi))
+
+        bu = tl.load(up_b + boff, mask=rmask[:, None], other=0)
+        scu = tl.load(sc_ptr + NGM + g_idx, mask=rmask, other=0.0).to(tl.bfloat16)[:, None]
+        mnu = tl.load(mn_ptr + NGM + g_idx, mask=rmask, other=0.0).to(tl.bfloat16)[:, None]
+        wu_lo = (bu & 15).to(tl.bfloat16) * scu + mnu
+        wu_hi = (bu >> 4).to(tl.bfloat16) * scu + mnu
+        acc_u += tl.dot(x_lo, tl.trans(wu_lo)) + tl.dot(x_hi, tl.trans(wu_hi))
+
+    act = (acc_g * tl.sigmoid(acc_g) * acc_u).to(tl.bfloat16)
+    tl.store(act_ptr + pos_idx[:, None] * I + rows64[None, :], act, mask=mmask[:, None] & rmask[None, :])
+
+
+@triton.jit
+def _moe_prefill_down_q4_kernel(
+    pool_ptr,
+    slot_row_ptr,
+    act_ptr,
+    sorted_rw_ptr,
+    starts_ptr,
+    counts_ptr,
+    y_sorted_ptr,
+    NBYTES: tl.constexpr,
+    NCODE: tl.constexpr,
+    NG: tl.constexpr,
+    NHALF: tl.constexpr,
+    NGM: tl.constexpr,
+    H: tl.constexpr,
+    I: tl.constexpr,
+    GROUP: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    pid_n = tl.program_id(0)
+    e = tl.program_id(1)
+    pid_m = tl.program_id(2)
+
+    cnt = tl.load(counts_ptr + e).to(tl.int32)
+    m_off = pid_m * BLOCK_M
+    if m_off >= cnt:
+        return
+    slot = tl.load(slot_row_ptr + e).to(tl.int64)
+    if slot < 0:
+        return
+
+    start = tl.load(starts_ptr + e).to(tl.int32)
+    ms = m_off + tl.arange(0, BLOCK_M)
+    mmask = ms < cnt
+    pos_idx = (start + ms).to(tl.int64)
+    rw = tl.load(sorted_rw_ptr + pos_idx, mask=mmask, other=0.0).to(tl.float32)
+
+    rows = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    rmask = rows < H
+    rows64 = rows.to(tl.int64)
+
+    HALF_G: tl.constexpr = GROUP // 2
+    ROW_B: tl.constexpr = I // 2
+    GPR: tl.constexpr = I // GROUP
+    j = tl.arange(0, HALF_G).to(tl.int64)
+
+    base = pool_ptr + slot * NBYTES
+    dn_b = base + 2 * NHALF
+    sc_ptr = (base + NCODE).to(tl.pointer_type(tl.float16))
+    mn_ptr = (base + NCODE + 2 * NG).to(tl.pointer_type(tl.float16))
+
+    acc = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
+    for c in range(GPR):
+        k0 = c * GROUP
+        a_base = act_ptr + pos_idx[:, None] * I + k0
+        a_lo = tl.load(a_base + j[None, :] * 2, mask=mmask[:, None], other=0.0).to(tl.bfloat16)
+        a_hi = tl.load(a_base + j[None, :] * 2 + 1, mask=mmask[:, None], other=0.0).to(tl.bfloat16)
+
+        boff = rows64[:, None] * ROW_B + c * HALF_G + j[None, :]
+        g_idx = 2 * NGM + rows64 * GPR + c
+
+        bd = tl.load(dn_b + boff, mask=rmask[:, None], other=0)
+        scd = tl.load(sc_ptr + g_idx, mask=rmask, other=0.0).to(tl.bfloat16)[:, None]
+        mnd = tl.load(mn_ptr + g_idx, mask=rmask, other=0.0).to(tl.bfloat16)[:, None]
+        wd_lo = (bd & 15).to(tl.bfloat16) * scd + mnd
+        wd_hi = (bd >> 4).to(tl.bfloat16) * scd + mnd
+        acc += tl.dot(a_lo, tl.trans(wd_lo)) + tl.dot(a_hi, tl.trans(wd_hi))
+
+    y = (acc * rw[:, None]).to(tl.bfloat16)
+    tl.store(y_sorted_ptr + pos_idx[:, None] * H + rows64[None, :], y, mask=mmask[:, None] & rmask[None, :])
+
+
+def moe_prefill_q4_grouped(pool, slot_row, sel, rw, x, n, H, I, E, group=128):
+    """Fused W4A16 Tensor-Core Grouped GEMM MoE prefill for N tokens (x: [N, H], sel: [N, K], rw: [N, K])."""
+    N, K = sel.shape
+    M = N * K
+    flat_e = sel.reshape(-1)
+    order = torch.argsort(flat_e)
+    sorted_tok = order // K
+    sorted_rw = rw.reshape(-1).float().index_select(0, order)
+    counts = torch.bincount(flat_e, minlength=E).to(torch.int32)
+    starts = (torch.cumsum(counts, dim=0) - counts).to(torch.int32)
+    max_c = int(counts.max().item())
+    if max_c == 0:
+        return torch.zeros_like(x)
+
+    bm = 32 if max_c <= 48 else 64
+    bn = 64
+    max_tiles = triton.cdiv(max_c, bm)
+    nbytes = pool.shape[1]
+    kw = dict(
+        NBYTES=nbytes, NCODE=3 * n // 2, NG=3 * n // group, NHALF=n // 2, NGM=n // group,
+        H=H, I=I, GROUP=group, BLOCK_M=bm, BLOCK_N=bn,
+    )
+    act = torch.empty((M, I), dtype=torch.bfloat16, device=x.device)
+    y_sorted = torch.empty((M, H), dtype=torch.bfloat16, device=x.device)
+    _moe_prefill_gu_q4_kernel[(triton.cdiv(I, bn), E, max_tiles)](
+        pool, slot_row, x.contiguous(), sorted_tok, starts, counts, act, num_warps=4, **kw
+    )
+    _moe_prefill_down_q4_kernel[(triton.cdiv(H, bn), E, max_tiles)](
+        pool, slot_row, act, sorted_rw, starts, counts, y_sorted, num_warps=4, **kw
+    )
+    out = torch.zeros((N, H), dtype=x.dtype, device=x.device)
+    out.index_add_(0, sorted_tok, y_sorted.to(x.dtype))
+    return out
