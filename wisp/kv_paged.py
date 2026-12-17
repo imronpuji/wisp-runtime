@@ -1393,7 +1393,7 @@ class SparsePagedDecoder:
         pid, in_p = pos // self.kv.P, pos % self.kv.P
 
         all_pages_fit = pid < (self.kv.max_active - 1)
-        low_hit_fallback = self.zero_sync and (self._last_hit_rate < 0.85)
+        low_hit_fallback = self.zero_sync and (self._last_hit_rate < 0.60)
         need_rescore = (
             (not self._active_valid)
             or low_hit_fallback
