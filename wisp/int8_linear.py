@@ -9,7 +9,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from .kernels import int8_gemv
+from .kernels import int8_gemm, int8_gemv
 
 
 def _quant_per_row_int8(w: torch.Tensor):
@@ -41,6 +41,12 @@ class Int8Linear(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if x.numel() == self.K and self.K % 128 == 0:
             y = int8_gemv(x.reshape(-1), self.weight, self.scale)
+            if self.bias is not None:
+                y = y + self.bias
+            return y.view(*x.shape[:-1], self.N)
+        M = x.numel() // self.K
+        if x.is_cuda and x.dtype == torch.bfloat16 and 1 < M <= 64 and self.K % 128 == 0:
+            y = int8_gemm(x.reshape(M, self.K), self.weight, self.scale)
             if self.bias is not None:
                 y = y + self.bias
             return y.view(*x.shape[:-1], self.N)

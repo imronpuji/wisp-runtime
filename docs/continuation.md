@@ -486,11 +486,13 @@ To serve multiple simultaneous users without head-of-line blocking, we implement
 
 ### Real Concurrent HTTP SSE Load Test (`Qwen3-Coder-30B-A3B-Instruct`, 4-bit 100% Exact, 24 GB VRAM, `max_tokens=128`)
 
-| Concurrent Users | Eager Batch Total | **Bucketed CUDA Graph Total** | Per-User Decode | TTFT (p50 / p95) | Wall Time |
-|---:|---:|---:|---:|---:|---:|
-| **1 user** | `14.3 tok/s` | **`79.5 tok/s` (`96.4` decode)** | **96.4 tok/s** | `0.29s / 0.29s` | `1.61s` |
-| **5 users** | `62.1 tok/s` | **`114.4 tok/s`** | **30.5 tok/s** | `0.32s / 0.41s` | `4.49s` |
-| **10 users** | `102.0 tok/s` | **`195.8 tok/s`** | **21.4 tok/s** | `0.57s / 0.91s` | `6.54s` |
-| **20 users** | `182.8 tok/s` | **`228.0 tok/s`** | **13.0 tok/s** | `1.07s / 2.18s` | `11.23s` |
+Added zero-materialization batched INT8 weight-only Tensor-Core GEMM (`_int8_gemm_wonly_kernel`: **4.9×** faster QKV, **4.7×** faster O_proj, **14.5×** faster `lm_head`, eliminating `2.44 GiB/step` of BF16 weight materialization):
+
+| Concurrent Users | Eager Batch | Bucketed Graph | **+ Batched INT8 GEMM** | Per-User Decode | TTFT (p50 / p95) | Wall Time |
+|---:|---:|---:|---:|---:|---:|---:|
+| **1 user** | `14.3 tok/s` | `79.5 tok/s` | **`78.8 tok/s` (`95.9` decode)** | **95.9 tok/s** | `0.30s / 0.30s` | `1.63s` |
+| **5 users** | `62.1 tok/s` | `114.4 tok/s` | **`194.5 tok/s`** (**+70%!**) | **43.0 tok/s** | `0.31s / 0.40s` | `3.29s` |
+| **10 users** | `102.0 tok/s` | `195.8 tok/s` | **`227.4 tok/s`** | **28.8 tok/s** | `0.55s / 0.88s` | `5.07s` |
+| **20 users** | `182.8 tok/s` | `228.0 tok/s` | **`253.1 tok/s`** | **14.2 tok/s** | `1.06s / 2.63s` | `10.12s` |
 
 *(Reproduce with `python scripts/bench_concurrent.py --url http://127.0.0.1:8001/v1 --users 1,5,10,20 --max-tokens 128`.)*
