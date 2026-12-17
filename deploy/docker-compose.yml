@@ -1,0 +1,52 @@
+# Example multi-GPU WiSP Runtime deployment (2 GPU workers + Prefix-Aware Router)
+# Run with: docker compose -f deploy/docker-compose.yml up -d
+services:
+  wisp-gpu-0:
+    image: wisp-runtime:latest
+    command: >
+      python3 scripts/serve_openai.py
+      --bits 4 --vram-gb 24 --max-batch 40 --kv-pages 1024 --port 8001
+    environment:
+      - WISP_MODEL=/data/Qwen3-Coder-30B-A3B-Instruct
+      - WISP_STORES=/data/stores
+      - WISP_COMPILE=0
+    volumes:
+      - /data:/data:ro
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ["0"]
+              capabilities: [gpu]
+
+  wisp-gpu-1:
+    image: wisp-runtime:latest
+    command: >
+      python3 scripts/serve_openai.py
+      --bits 4 --vram-gb 24 --max-batch 40 --kv-pages 1024 --port 8001
+    environment:
+      - WISP_MODEL=/data/Qwen3-Coder-30B-A3B-Instruct
+      - WISP_STORES=/data/stores
+      - WISP_COMPILE=0
+    volumes:
+      - /data:/data:ro
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ["1"]
+              capabilities: [gpu]
+
+  wisp-router:
+    image: wisp-runtime:latest
+    command: >
+      python3 scripts/router.py
+      --workers http://wisp-gpu-0:8001,http://wisp-gpu-1:8001
+      --port 8000 --spillover 0.85
+    ports:
+      - "8000:8000"
+    depends_on:
+      - wisp-gpu-0
+      - wisp-gpu-1

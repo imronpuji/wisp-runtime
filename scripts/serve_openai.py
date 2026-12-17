@@ -30,7 +30,7 @@ import torch
 import uvicorn
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 
 from wisp import runner
 from wisp.batch_engine import ContinuousBatchEngine, SharedPagedKV
@@ -280,6 +280,45 @@ def list_models():
             }
         ],
     }
+
+
+@app.get("/metrics", response_class=PlainTextResponse)
+def metrics():
+    """Prometheus text exposition metrics for KEDA / Grafana / Cloud Autoscalers."""
+    eng = STATE.get("batch_engine")
+    if eng is not None:
+        tot_p = max(1, eng.stats["prefix_total_prompt_tokens"])
+        reuse_ratio = eng.stats["prefix_reused_tokens"] / tot_p
+        util = eng.stats["active"] / max(1, eng.max_batch)
+        lines = [
+            "# HELP wisp_active_users Current concurrent active users decoding",
+            "# TYPE wisp_active_users gauge",
+            f"wisp_active_users {eng.stats['active']}",
+            "# HELP wisp_max_batch Configured max concurrent batch size",
+            "# TYPE wisp_max_batch gauge",
+            f"wisp_max_batch {eng.max_batch}",
+            "# HELP wisp_batch_utilization Ratio of active_users / max_batch",
+            "# TYPE wisp_batch_utilization gauge",
+            f"wisp_batch_utilization {util:.4f}",
+            "# HELP wisp_free_kv_pages Free GPU INT8 KV pages available",
+            "# TYPE wisp_free_kv_pages gauge",
+            f"wisp_free_kv_pages {eng.kv.num_free()}",
+            "# HELP wisp_prefix_cached_pages Cached Radix/APC prefix KV pages",
+            "# TYPE wisp_prefix_cached_pages gauge",
+            f"wisp_prefix_cached_pages {eng.kv.num_cached_pages()}",
+            "# HELP wisp_prefix_reuse_ratio Fraction of prompt tokens served from prefix cache",
+            "# TYPE wisp_prefix_reuse_ratio gauge",
+            f"wisp_prefix_reuse_ratio {reuse_ratio:.4f}",
+            "# HELP wisp_requests_total Total completed/admitted requests",
+            "# TYPE wisp_requests_total counter",
+            f"wisp_requests_total {eng.stats['requests']}",
+            "# HELP wisp_tokens_total Total generated tokens",
+            "# TYPE wisp_tokens_total counter",
+            f"wisp_tokens_total {eng.stats['tokens']}",
+        ]
+        return "\n".join(lines) + "\n"
+    kv_pos = STATE["kv"].pos if STATE.get("kv") is not None else 0
+    return f"wisp_single_user_kv_pos {kv_pos}\n"
 
 
 @app.get("/health")

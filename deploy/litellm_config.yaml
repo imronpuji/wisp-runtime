@@ -1,0 +1,13 @@
+# Drop-in LiteLLM Proxy config pointing at WiSP Prefix-Aware Router (or direct GPU workers)
+# Run with: litellm --config deploy/litellm_config.yaml --port 4000
+model_list:
+  - model_name: wisp-qwen3-coder-30b
+    litellm_params:
+      model: openai/wisp-qwen3-coder-30b-a3b
+      api_base: http://127.0.0.1:8000/v1
+      api_key: wisp-local
+
+router_settings:
+  routing_strategy: least-busy
+  num_retries: 2
+  timeout: 300
