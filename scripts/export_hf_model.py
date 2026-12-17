@@ -103,7 +103,7 @@ def main():
     api.create_repo(repo_id=a.repo_id, repo_type="model", private=a.private, exist_ok=True)
 
     with tempfile.NamedTemporaryFile("w", suffix=".md", delete=False) as f:
-        f.write(MODEL_CARD.format(repo_id=a.repo_id))
+        f.write(MODEL_CARD.replace("{repo_id}", a.repo_id))
         readme_path = f.name
 
     try:
