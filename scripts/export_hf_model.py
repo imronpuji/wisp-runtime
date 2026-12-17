@@ -47,12 +47,13 @@ Pre-quantized **4-bit (group=128) WiSP ExpertStore** for `Qwen/Qwen4-35B-A3B-FP8
 
 | Scenario | Aggregate Throughput | p50 TTFT | max TTFT | Radix Prefix Reuse | Errors |
 |---|---:|---:|---:|---:|---:|
-| 1 user (short) | **54.8 tok/s** decode (56.8 single-graph) | 0.42s | 0.42s | — | 0 |
+| 1 user @ 18K coding (Native 4-bit MTP + Suffix + `K=4` Graph) | **80.5–105.1 tok/s** | 0.50s | 0.56s | 99%+ | 0 |
 | 10 users × 20K Shared Tools (Warm) | **147.9 tok/s** | 1.92s | 1.93s | 97.2% (320 pages) | 0 |
 | 20 users × 20K Shared Tools (Warm) | **202.5 tok/s** | 2.71s | 2.72s | 97.2% (320 pages) | 0 |
 | 40 users × 20K Shared Tools (Warm) | **250.9 tok/s** | 4.14s | 4.48s | 97.2% (320 pages) | 0 |
 
 ### Key Techniques & Papers
+- **Native 4-bit MTP + SuffixDecoding Speculative Decoding**: loads `mtp.layers.0.*` (`+0.40 GiB` VRAM) into a 1-layer CUDA Graph + CUDA-graphed `K=4` lossless verifier with bit-exact DeltaNet/PLE rollback (**65.5%** 3-step acceptance, **80.5–105.1 tok/s @ 18K**).
 - **Sparse Hybrid Prefix Caching** (`arXiv:2605.05219`): snapshots 30-layer Gated DeltaNet + PLE states (~70 MB CPU RAM, 0 VRAM) alongside `SharedPagedKV` INT8 pages at LCP / `<|im_end|>` boundaries.
 - **Hydragen Batched Shared-Prefix Attention** (`arXiv:2402.05099`): `cascade_prefix_attn_int8` + `cascade_paged_gqa_decode_int8` read shared 20K–40K KV pages once for all concurrent users.
 - **Zero-Gate Padding Triton Gated DeltaNet** (`fla-core`): exact `g=0, beta=0 -> S_t = S_{t-1}` right-padding enables 1-pass batched variable-length warm suffix prefill (`0.00e+00` output diff) + `0.038 ms/layer` CUDA-graphed decode.
