@@ -634,6 +634,7 @@ class SparsePagedDecoder:
 
         self.graphs, self.full_graph, self._key = None, None, None
         self._active_valid = False
+        self._last_hit_rate = 1.0
         self._steps_since_rescore = self.rescore_every  # force rescore on first decode token after prefill!
 
     def _rotary(self, positions: torch.Tensor):
@@ -1249,6 +1250,7 @@ class SparsePagedDecoder:
         core.stats["calls"] += L
         self.rt.stats["layer_calls"] += L
         self.rt.stats["gpu_experts"] += L * self.k
+        self._last_hit_rate = hits / max(1, hits + len(misses))
         if misses and self.max_admit_per_tok > 0:
             n_adm = cache.admit_async(misses[: self.max_admit_per_tok], hit_slots)
             if n_adm > 0:
@@ -1376,6 +1378,7 @@ class SparsePagedDecoder:
 
         self.kv.pos = pos + 1
         self._active_valid = True
+        self._last_hit_rate = 1.0
         self._steps_since_rescore = 1
         if self.zero_sync:
             self._sync_slot_table()
@@ -1390,8 +1393,10 @@ class SparsePagedDecoder:
         pid, in_p = pos // self.kv.P, pos % self.kv.P
 
         all_pages_fit = pid < (self.kv.max_active - 1)
+        low_hit_fallback = self.zero_sync and (self._last_hit_rate < 0.85)
         need_rescore = (
             (not self._active_valid)
+            or low_hit_fallback
             or (in_p == 0 and pid > 0)
             or (not all_pages_fit and self._steps_since_rescore >= self.rescore_every)
         )

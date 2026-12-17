@@ -1359,12 +1359,15 @@ def _gpu_cam_route_kernel(
         if s_j < 0.0:
             bk_e = tl.argmax(res_p, axis=0)
             bk_p = tl.max(res_p, axis=0)
-            norm_w = w_j / tl.maximum(raw_sum, 1.0e-9)
-            if (j > 0) and (MISS_SKIP > 0.0) and (bk_p < SUB_RATIO * w_j) and (norm_w < MISS_SKIP):
-                tl.store(meta_out_ptr + j, first_res_slot.to(tl.float32))
-                tl.store(meta_out_ptr + K + j, 0.0)
-                w_j = 0.0
-            elif bk_p > 0.0:
+            # Quality-guarded CAM-Sub: ONLY substitute if backup is genuinely close (>= SUB_RATIO * w_j);
+            # otherwise skip (w=0) rather than injecting an irrelevant expert that causes repetition loops!
+            if (bk_p >= SUB_RATIO * w_j) and (bk_p > 0.0):
+                bk_sl = tl.sum(tl.where(e == bk_e, sl, 0), axis=0)
+                tl.store(meta_out_ptr + j, bk_sl.to(tl.float32))
+                tl.store(meta_out_ptr + K + j, bk_p)
+                res_p = tl.where(e == bk_e, -1.0, res_p)
+                w_j = bk_p
+            elif (j == 0) and (bk_p > 0.0) and (first_res_slot < 0):
                 bk_sl = tl.sum(tl.where(e == bk_e, sl, 0), axis=0)
                 tl.store(meta_out_ptr + j, bk_sl.to(tl.float32))
                 tl.store(meta_out_ptr + K + j, bk_p)
